@@ -1,1 +1,7487 @@
+/*
+ * 究極のブーバ・キキ 形状探索実験｜V29 参加者ID入力版
+ * p5.js Web Editor の sketch.js をこのファイルの全文で置き換える。
+ *
+ * 【形状】32アンカー、6特徴群、99パラメータ。Bezier輪郭の自己交差を検査する。
+ * 【受付】言語選択の下に参加者ID入力。両課題とZIP/CSV/PNGで同じIDを使う。
+ * 【初期】両課題で共通の初期9形状（線に近い横長の形状を1つ含む）。
+ * 【選択】毎回9候補。1枚は前回選択形、8枚は新規生成。
+ *   Early: 現在形を発展させる候補3枚 + 多方向に変化する候補5枚。
+ *   Middle/Late: 全体1、尖端性2、角度性2、アンカー配置1、複合2。
+ * 【段階】Early最短5/最大10、Middle最短5/最大8、Late最短3。
+ * 【終了確認】Lateの直近3移動中2回が0.008以下、かつ最新も0.008以下。
+ *   この判定は「終了確認画面を見せる時点」であり、完成度ではない。
+ * 【評価】各課題終了後に7段階評価3問 + 選択方法1問。
+ * 【保存】全回答後にCSV(294列)・Bouba/Kiki PNG・比較PNGをZIPで一括保存。
+ */
 
+// 現行の形状モデル・探索・収束・データ出力に使う設定値。
+const MAIN_EXPERIMENT_BUILD = "MAIN_V29_MANUAL_PARTICIPANT_ID_20261020";
+const MODEL_VERSION = "B_32anchors_exp3p4_guard24_structured8_paired_width_local_late_015_stage_adaptive_current_autoreview_on_main_v29_manualid_movement_only_v21_roleon_vison_contourexpressive_proposalexpressive";
+const CONVERGENCE_POLICY = "movement_only_v21";
+const WIDTH_PROFILE_MODE = "local_late_015"; // CSVの比較用記録値
+const AUTO_REVIEW_COOLDOWN_SELECTIONS = 6;
+const AUTO_CONVERGENCE_MIN_LATE_SELECTIONS = 3;
+const AUTO_CONVERGENCE_CONSECUTIVE_MOVES = 3;
+const EARLY_VISUAL_MOVEMENT_THRESHOLD=0.025;
+const MIDDLE_VISUAL_MOVEMENT_THRESHOLD=0.020;
+const CONVERGENCE_RULE={threshold:0.008,minSmallMovements:2,latestMustBeSmall:true};
+const AUTO_CONVERGENCE_VISUAL_THRESHOLD = CONVERGENCE_RULE.threshold;
+const VISUAL_DISTANCE_METRIC_NAME = "boundary_chamfer_rms_128_normalized_62";
+const ANGULARITY_TRIAL_CENTERS=12;
+const ANGULARITY_MAX_VALIDATIONS=5;
+const ANGULARITY_LOCAL_GAIN=2.50;
+const EARLY_BLEND_START=0.95;
+const EARLY_BLEND_END=0.26;
+const MAX_REPLACEMENTS_PER_ROUND=2;
+const REPLACEMENT_TRIALS=2;
+const RECOVERY_ROUNDS=3;
+const RECOVERY_WIDTH_MULTIPLIER=1.45;
+const TASK_ORDER_OVERRIDE="random"; // random / bouba_first / kiki_first
+const NUM_ANCHORS=32;
+const SAMPLES_PER_SEGMENT=6;
+const BASE_RADIUS=62;
+const POINTEDNESS_RADIUS_GAIN=0.95;
+const POINTEDNESS_RADIUS_POWER=0.85;
+const ANGULARITY_MIN_HANDLE=0.025;
+const ANGULARITY_CURVE_POWER=1.20;
+const ANGULARITY_CORNER_POWER=1.75;
+const ANGULARITY_SMOOTH_GAIN=2.0;
+
+function pointednessRadiusOffset(centeredPointedness) {
+  const magnitude=Math.min(1,Math.abs(centeredPointedness)*2);
+  const sign=centeredPointedness<0?-1:1;
+  return BASE_RADIUS*POINTEDNESS_RADIUS_GAIN*0.5*sign*
+    Math.pow(magnitude,POINTEDNESS_RADIUS_POWER);
+}
+
+
+function angularityHandleStrength(angularity){
+  const a=clamp01(angularity);
+  return ANGULARITY_MIN_HANDLE+
+    (1-ANGULARITY_MIN_HANDLE)*Math.pow(1-a,ANGULARITY_CURVE_POWER);
+}
+
+
+function bezierControlPoints(p0, p1, p2, p3, a1, a2) {
+  const strength1 = angularityHandleStrength(a1);
+  const strength2 = angularityHandleStrength(a2);
+  const smooth1x = (p2.x - p0.x) / 6 * strength1 * ANGULARITY_SMOOTH_GAIN;
+  const smooth1y = (p2.y - p0.y) / 6 * strength1 * ANGULARITY_SMOOTH_GAIN;
+  const smooth2x = (p3.x - p1.x) / 6 * strength2 * ANGULARITY_SMOOTH_GAIN;
+  const smooth2y = (p3.y - p1.y) / 6 * strength2 * ANGULARITY_SMOOTH_GAIN;
+  // 角度性1: 各端点の接線を隣接辺に沿わせ、頂点の折れ目を作る。
+  // 角度性0: 従来の平滑接線。中間値では連続補間する。
+  const corner1=Math.pow(clamp01(a1),ANGULARITY_CORNER_POWER);
+  const corner2=Math.pow(clamp01(a2),ANGULARITY_CORNER_POWER);
+  const edgeX=(p2.x-p1.x)/3, edgeY=(p2.y-p1.y)/3;
+  return {
+    cp1x:p1.x+(1-corner1)*smooth1x+corner1*edgeX,
+    cp1y:p1.y+(1-corner1)*smooth1y+corner1*edgeY,
+    cp2x:p2.x-(1-corner2)*smooth2x-corner2*edgeX,
+    cp2y:p2.y-(1-corner2)*smooth2y-corner2*edgeY
+  };
+}
+
+// 伸長性はパラメータとして0〜1全域を保持するが、
+// 見た目への反映だけを弱める。
+// 伸長性の描画倍率は0.5。保存値自体は0〜1。
+const ELONGATION_VISUAL_GAIN = 0.50;
+
+// アンカー配置は「角張り」ではなく、頂点の密集・疎開を担当する。
+// 32点の独立乱数は維持しつつ、描画時に隣接3点だけ軽く平滑化する。
+// これにより候補ごとの配置差は残しながら、局所的な急変で輪郭が
+// 勝手に角張ることを抑える。
+
+const ANCHOR_INTERVAL_SMOOTH_PREV = 0.20;
+const ANCHOR_INTERVAL_SMOOTH_CENTER = 0.60;
+const ANCHOR_INTERVAL_SMOOTH_NEXT = 0.20;
+
+const SHAPE_COUNT = 9;
+const COLS = 3;
+const ROWS = 3;
+
+// 選択画面はPC表示を前提に、
+// 左側へ9候補、右側へ「現在の形」を置く。
+const CARD_WIDTH = 304;
+const CARD_HEIGHT = 226;
+const CARD_GAP_X = 16;
+const CARD_GAP_Y = 16;
+const CARD_START_X = 30;
+const CARD_START_Y = 88;
+
+const CURRENT_SHAPE_PANEL = {
+x: 1040,
+y: 88,
+w: 530,
+h: 738
+};
+
+const CURRENT_SHAPE_PREVIEW = {
+x: 1115,
+y: 210,
+w: 380,
+h: 315
+};
+
+// 形状は6つの特徴群から構成する。
+// 伸長性1 + 周波数1 + 振幅1 + 尖端性32 + 角度性32 + アンカー配置32
+// = 99パラメータ。
+// 尖端性・角度性・アンカー配置は32アンカーそれぞれの値を保持する。
+const AXIS_COUNT = 6;
+const SHAPE_PARAMETER_DIMENSION = 3 + NUM_ANCHORS * 3;
+
+const PARAM_MIN = 0;
+const PARAM_MAX = 1;
+
+// ============================================================
+// 段階遷移・収束判定
+//
+// 段階遷移と自動収束はすべて
+// 「実際に参加者が選んだ形状どうしの輪郭距離 D_vis」で統一する。
+// 各段階では直近3回の輪郭移動を記録。Early/Middle段階移行は
+// 「最新2回の移動が連続して閾値以下」で判定する。Lateは別の3回判定。
+// これにより、直前に大きく動いた後の1回だけの小移動では
+// 安定と判定しない。
+// ============================================================
+
+const SELECTION_MOVEMENT_WINDOW = 3;
+const CONSECUTIVE_STABLE_REQUIRED = 2;
+
+// Early → Middle
+const EARLY_MOVEMENT_THRESHOLD = EARLY_VISUAL_MOVEMENT_THRESHOLD;
+const MIN_EARLY_ROUNDS = 5;
+const MAX_EARLY_ROUNDS = 10;
+
+// Middle → Late
+const MIDDLE_MOVEMENT_THRESHOLD = MIDDLE_VISUAL_MOVEMENT_THRESHOLD;
+const MIN_MIDDLE_ROUNDS = 5;
+const MAX_MIDDLE_ROUNDS = 8;
+
+// Late → 終了確認。本人が「終了」または「続行」を選ぶ。
+const LATE_MOVEMENT_THRESHOLD = AUTO_CONVERGENCE_VISUAL_THRESHOLD;
+
+
+// 自分の理想形だと思ったら、最初の図形選択の直後から自主終了できる。
+const MIN_SELF_FINISH_SELECTIONS = 1;
+
+// ============================================================
+// ボタン
+// ============================================================
+
+// 言語選択
+const LANGUAGE_JA_BUTTON = {
+x: 300,
+y: 380,
+w: 270,
+h: 72
+};
+
+const LANGUAGE_EN_BUTTON = {
+x: 630,
+y: 380,
+w: 270,
+h: 72
+};
+
+// 言語ボタンの直下に配置する参加者ID入力欄（HTML入力によるキーボード・貼り付け対応）。
+const PARTICIPANT_ID_FIELD = {x:390,y:516,w:420,h:52};
+const PARTICIPANT_ID_MAX_LENGTH = 24;
+const LANGUAGE_CONTINUE_BUTTON = {
+x: 450,
+y: 658,
+w: 300,
+h: 58
+};
+
+// 説明画面から事前質問へ戻る
+const INTRO_BACK_TO_PROFILE_BUTTON = {
+x: 45,
+y: 30,
+w: 190,
+h: 42
+};
+
+// 事前質問
+const PROFILE_BACK_BUTTON = {
+x: 45,
+y: 30,
+w: 190,
+h: 42
+};
+
+const PROFILE_CONTINUE_BUTTON = {
+x: 450,
+y: 800,
+w: 300,
+h: 58
+};
+
+const PROFILE_OPTION_W = 215;
+const PROFILE_OPTION_H = 52;
+const PROFILE_OPTION_GAP = 18;
+const PROFILE_OPTION_START_X = 143;
+
+const PROFILE_AGE_Y = 250;
+const PROFILE_GENDER_Y = 430;
+const PROFILE_DESIGN_Y = 610;
+
+// 評価
+const RATING_BUTTON_SIZE = 48;
+const RATING_BUTTON_GAP = 18;
+const RATING_START_X = 378;
+const RATING_WORD_Y = 385;
+const RATING_CONTROL_Y = 506;
+const RATING_EASE_Y = 627;
+
+// Q1音と形の適合、Q2自分の感覚に沿った探索、Q3候補の選びやすさ（各7件法）、
+// Q4選択方法（単一選択）。初めから完成形を想像したことを前提としない。
+const STRATEGY_OPTION_IDS = ["prior", "emergent", "relative", "other"];
+const STRATEGY_OPTION_X = 140;
+const STRATEGY_OPTION_W = 920;
+const STRATEGY_OPTION_Y = 743;
+const STRATEGY_OPTION_H = 35;
+const STRATEGY_OPTION_STEP = 44;
+function getStrategyOptionRect(index) {
+  return {x:STRATEGY_OPTION_X, y:STRATEGY_OPTION_Y + index*STRATEGY_OPTION_STEP,
+          w:STRATEGY_OPTION_W, h:STRATEGY_OPTION_H};
+}
+function getStrategyOptionAtMouse() {
+  for(let i=0;i<STRATEGY_OPTION_IDS.length;i++){
+    if(isInsideButton(uiPointerX(),uiPointerY(),getStrategyOptionRect(i))) return STRATEGY_OPTION_IDS[i];
+  }
+  return null;
+}
+const STRATEGY_LABELS = [
+  ["開始前から、何となく形のイメージがあった", "I had a rough idea of the shape before starting"],
+  ["選択を繰り返す中で、形のイメージができていった", "The image of the shape developed as I made choices"],
+  ["完成形は考えず、その都度、音に合う図形を選んでいた", "I chose what felt right for the sound each time, without a final shape in mind"],
+  ["その他・どれにも当てはまらない", "Other / None of these"]
+];
+const RATING_CONTINUE_BUTTON = {
+x: 450,
+y: 925,
+w: 300,
+h: 58
+};
+
+const BREAK_CONTINUE_BUTTON = {
+x: 450,
+y: 700,
+w: 300,
+h: 58
+};
+
+// 事後質問
+const POST_OPTION_W = 215;
+const POST_OPTION_H = 58;
+const POST_OPTION_GAP = 18;
+const POST_OPTION_START_X = 143;
+const POST_KNOWLEDGE_Y = 430;
+
+const POST_FINISH_BUTTON = {
+x: 420,
+y: 650,
+w: 360,
+h: 62
+};
+
+// 保存完了画面の再保存ボタン。
+// 通常は事後質問の終了ボタンを押した時点で自動保存される。
+const REDOWNLOAD_BUTTON = {
+x: 450,
+y: 650,
+w: 300,
+h: 58
+};
+
+const UNDO_BUTTON = {
+x: 1310,
+y: 10,
+w: 260,
+h: 42
+};
+
+const SELF_FINISH_BUTTON = {
+x: 1125,
+y: 690,
+w: 360,
+h: 62
+};
+
+const DECISION_ACCEPT_BUTTON = {
+x: 285,
+y: 790,
+w: 270,
+h: 50
+};
+
+const DECISION_CONTINUE_BUTTON = {
+x: 645,
+y: 790,
+w: 270,
+h: 50
+};
+
+const START_BUTTON = {
+x: 450,
+y: 860,
+w: 300,
+h: 58
+};
+
+// ============================================================
+// 状態
+// ============================================================
+
+let shapes = [];
+
+let referenceShape = null;
+
+let selectionHistory = [];
+
+let cardPositions = [];
+
+let selectedIndex = -1;
+
+let roundNumber = 1;
+
+let currentStage = "early";
+
+// 各段階で実際に何ROUND探索したかを数えるための開始ROUND。
+// transition判定はROUND選択後に行われるため、
+// 次に表示されるROUNDを新段階の開始ROUNDとして記録する。
+let middleStartRound = null;
+let lateStartRound = null;
+
+// 段階遷移の記録。
+// stable = 移動量が安定して移行 / max_round = 上限ROUNDで移行
+let earlyTransitionRound = null;
+let earlyTransitionReason = null;
+let earlyTransitionMovements = [];
+let earlyTransitionVisualMovements = [];
+
+let middleTransitionRound = null;
+let middleTransitionReason = null;
+let middleTransitionMovements = [];
+let middleTransitionVisualMovements = [];
+
+// 段階ごとの判定に他段階の履歴を混ぜないための実選択履歴。
+let middleSelectionHistory = [];
+let lateSelectionHistory = [];
+
+let preferenceConverged = false;
+
+let finalShape = null;
+
+
+// 終了方法を実験結果として保存する。
+// self_stop                  : 参加者が自主終了（確認ボタンから決定）
+// auto_convergence_confirmed : Lateで安定判定が出て本人が終了を選択
+let terminationType = null;
+let terminationRound = null;
+
+// 安定判定画面で「探索を続ける」を選んだ回数。
+let convergenceContinueCount = 0;
+let recoveryRoundsRemaining = 0;
+let roundRecoveryActive = 0;
+let roundStartedAtMs = null;
+let currentChoiceElapsedMs = null;
+let explorationControlRating = null;
+let candidateChoiceEaseRating = null;
+let selectionStrategy = null;
+let sessionRandomSeed = null;
+
+let lastAutoReviewSelectionCount = null;
+let lateCheckinShown = false;
+let autoReviewTrigger = null;
+let acceptedAutoReviewTrigger = null;
+let autoReviewEvents = [];
+
+// 最終決定画面で一時的に保持する状態。
+let decisionReason = null;
+let decisionShape = null;
+
+// ============================================================
+// 本実験用セッション状態
+// ============================================================
+
+// 参加者IDは冒頭で入力する。氏名等の個人情報は入力させない。
+let participantId = "";
+let participantIdInput = null;
+let participantIdCanvas = null;
+
+// "ja" / "en"
+let experimentLanguage = null;
+let languageValidationMessage = "";
+
+// ブーバ先行 / キキ先行は参加者に選ばせず、セッションごとに50%で決定する。
+let selectedTaskOrder = null; // "bouba_first" / "kiki_first"
+let taskOrder = [];
+let currentTaskIndex = 0;
+let currentTarget = "bouba";
+
+// 各課題の確定結果と、全ROUND履歴。
+let taskResults = [];
+let allRoundRecords = [];
+let currentRoundRecords = [];
+// そのROUNDで実際に提示した全9候補のパラメータを保存する。
+let allCandidateRecords = [];
+let currentCandidateRecords = [];
+
+// 各課題終了後の7件法評価。
+let wordLikenessRating = null;
+
+// ============================================================
+// 被験者特性
+//
+// 実験前：年齢群・性別・造形経験
+// 実験後：ブーバ・キキ効果の事前知識
+// ============================================================
+
+let participantAgeGroup = null;
+let gender = null;
+let designExperience = null;
+let priorKnowledge = null;
+
+let profileValidationMessage = "";
+let dataSavedAutomatically = false;
+let lastSavedFileName = "";
+let exportErrorMessage = "";
+let savedExportFileNames = [];
+
+let taskStartedAtMs = null;
+let taskEndedAtMs = null;
+let sessionStartedAtIso = null;
+
+let screenMode = "language";
+
+let isTransitioning = false;
+
+// 各選択の直前状態を保存する。
+// 1回選ぶごとに1つ積み、UNDOを押すたびに1つ前へ戻る。
+// セッション中は初期ROUNDまで何回でも戻れる。
+let undoStack = [];
+
+// ============================================================
+// setup
+// ============================================================
+
+// 選択画面は1600x900に配置。その他の既存画面は縦横比を保って縮小・中央配置する。
+// 研究で用いる図形そのものを縦横非等倍で拡縮しないことが重要。
+const CANVAS_W = 1600, CANVAS_H = 900;
+const LEGACY_W = 1200, LEGACY_H = 1050;
+const OTHER_SCREEN_SCALE = 0.82;
+const OTHER_SCREEN_X = (CANVAS_W - LEGACY_W * OTHER_SCREEN_SCALE) / 2;
+const OTHER_SCREEN_Y = (CANVAS_H - LEGACY_H * OTHER_SCREEN_SCALE) / 2;
+function uiPointerX() {
+  return screenMode === "selection" ? mouseX : (mouseX - OTHER_SCREEN_X) / OTHER_SCREEN_SCALE;
+}
+function uiPointerY() {
+  return screenMode === "selection" ? mouseY : (mouseY - OTHER_SCREEN_Y) / OTHER_SCREEN_SCALE;
+}
+
+function setup() {
+
+const canvasRenderer = createCanvas(CANVAS_W, CANVAS_H);
+// Web Editor の狭いプレビューでもスクロールを減らして16:9で表示。
+if (canvasRenderer && canvasRenderer.elt && canvasRenderer.elt.style) {
+  canvasRenderer.elt.style.width = "min(96vw, 163.5vh)";
+  canvasRenderer.elt.style.height = "auto";
+  canvasRenderer.elt.style.maxWidth = "1600px";
+  canvasRenderer.elt.style.display = "block";
+  canvasRenderer.elt.style.margin = "0 auto";
+}
+
+
+textFont(
+"sans-serif"
+);
+
+screenMode = "language";
+initializeParticipantIdInput(canvasRenderer && canvasRenderer.elt);
+
+noLoop();
+}
+
+// ============================================================
+// draw
+// ============================================================
+
+function draw() {
+
+background(245);
+
+// 画面表示の縮小率を統一し、図形を縦横非等倍に伸縮しない。
+const onWideSelection = screenMode === "selection";
+if (!onWideSelection) { push(); translate(OTHER_SCREEN_X, OTHER_SCREEN_Y); scale(OTHER_SCREEN_SCALE); }
+
+if (
+screenMode === "language"
+) {
+
+drawLanguageScreen();
+
+}
+else if (
+screenMode === "profile"
+) {
+
+drawParticipantProfileScreen();
+
+}
+else if (
+screenMode === "intro"
+) {
+
+drawIntroScreen();
+
+}
+else if (
+screenMode === "selection"
+) {
+
+drawSelectionScreen();
+
+}
+else if (
+screenMode === "decision"
+) {
+
+drawDecisionScreen();
+
+}
+else if (
+screenMode === "rating"
+) {
+
+drawRatingScreen();
+
+}
+else if (
+screenMode === "break"
+) {
+
+drawBreakScreen();
+
+}
+else if (
+screenMode === "post"
+) {
+
+drawPostExperimentScreen();
+
+}
+else {
+
+drawCompleteScreen();
+
+}
+
+if (!onWideSelection) pop();
+// キャンバスのCSS縮小に合わせて入力欄を揃え、言語選択画面以外では隠す。
+syncParticipantIdInput();
+
+}
+
+// ============================================================
+// 表示言語・参加者ID・課題順
+// ============================================================
+
+function ui(
+ja,
+en
+) {
+
+return experimentLanguage === "en"
+? en
+: ja;
+
+}
+
+
+function getTargetWordLabel() {
+
+return currentTarget === "kiki"
+? (
+    experimentLanguage === "en"
+    ? "Kiki"
+    : "キキ"
+  )
+: (
+    experimentLanguage === "en"
+    ? "Bouba"
+    : "ブーバ"
+  );
+
+}
+
+// 入力値はファイル名にも使用するため、半角英数字・ハイフン・下線に限定。
+function isValidParticipantId(value) {
+  return /^[A-Za-z0-9_-]{1,24}$/.test(value);
+}
+function readParticipantId() {
+  return String(participantIdInput ? participantIdInput.value : participantId).trim();
+}
+
+// HTML入力欄をキャンバスの上に重ねる。p5.js以外の追加ライブラリは不要。
+function initializeParticipantIdInput(canvasElement) {
+  if(typeof document === "undefined" || !document.createElement || !document.body || !canvasElement) return;
+  participantIdCanvas = canvasElement;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.maxLength = PARTICIPANT_ID_MAX_LENGTH;
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.placeholder = "例 / 001";
+  input.setAttribute("aria-label", "参加者ID / Participant ID");
+  input.style.position = "fixed";
+  input.style.boxSizing = "border-box";
+  input.style.background = "#ffffff";
+  input.style.color = "#202020";
+  input.style.border = "1.5px solid #8a8a8a";
+  input.style.borderRadius = "9px";
+  input.style.padding = "0 14px";
+  input.style.fontFamily = "sans-serif";
+  input.style.outlineOffset = "2px";
+  input.style.zIndex = "100";
+  input.addEventListener("input", () => {
+    participantId = readParticipantId();
+    languageValidationMessage = "";
+    redraw();
+  });
+  input.addEventListener("keydown", (event) => {
+    if(event.key === "Enter") {
+      event.preventDefault();
+      proceedFromLanguageScreen();
+    }
+  });
+  document.body.appendChild(input);
+  participantIdInput = input;
+  if(typeof window !== "undefined" && window.addEventListener)
+    window.addEventListener("resize", syncParticipantIdInput);
+  syncParticipantIdInput();
+}
+
+function syncParticipantIdInput() {
+  if(!participantIdInput || !participantIdCanvas || !participantIdCanvas.getBoundingClientRect) return;
+  const visible = screenMode === "language";
+  participantIdInput.style.display = visible ? "block" : "none";
+  if(!visible) return;
+  const rect = participantIdCanvas.getBoundingClientRect();
+  if(!rect.width || !rect.height) return;
+  const scaleX = rect.width / CANVAS_W;
+  const scaleY = rect.height / CANVAS_H;
+  const r = PARTICIPANT_ID_FIELD;
+  participantIdInput.style.left = (rect.left + (OTHER_SCREEN_X + r.x*OTHER_SCREEN_SCALE)*scaleX) + "px";
+  participantIdInput.style.top = (rect.top + (OTHER_SCREEN_Y + r.y*OTHER_SCREEN_SCALE)*scaleY) + "px";
+  participantIdInput.style.width = (r.w*OTHER_SCREEN_SCALE*scaleX) + "px";
+  participantIdInput.style.height = (r.h*OTHER_SCREEN_SCALE*scaleY) + "px";
+  participantIdInput.style.fontSize = Math.max(13, 18*OTHER_SCREEN_SCALE*scaleY) + "px";
+}
+
+function proceedFromLanguageScreen() {
+  if(experimentLanguage === null) {
+    languageValidationMessage = "言語を選択してください / Please select a language.";
+    redraw();
+    return false;
+  }
+  const enteredId = readParticipantId();
+  if(!isValidParticipantId(enteredId)) {
+    languageValidationMessage = enteredId
+      ? "IDは半角英数字・-・_ の1〜24文字にしてください / Use 1–24 letters, numbers, - or _."
+      : "参加者IDを入力してください / Please enter a participant ID.";
+    redraw();
+    return false;
+  }
+  participantId = enteredId;
+  if(participantIdInput) participantIdInput.value = participantId;
+  languageValidationMessage = "";
+  initializeAnonymousSession();
+  screenMode = "profile";
+  profileValidationMessage = "";
+  redraw();
+  return true;
+}
+
+
+function initializeAnonymousSession() {
+
+if (!isValidParticipantId(participantId)) {
+  throw new Error("開始前に有効な参加者IDを入力してください。");
+}
+
+if (!selectedTaskOrder) {
+  if(!["random","bouba_first","kiki_first"].includes(TASK_ORDER_OVERRIDE))
+    throw new Error("TASK_ORDER_OVERRIDEの指定が不正です");
+  selectedTaskOrder = TASK_ORDER_OVERRIDE === "random"
+    ? (Math.random()<0.5 ? "bouba_first" : "kiki_first")
+    : TASK_ORDER_OVERRIDE;
+}
+
+  if(sessionRandomSeed===null){
+    sessionRandomSeed=1+Math.floor(Math.random()*2147483646);
+    if(typeof randomSeed==="function") randomSeed(sessionRandomSeed);
+  }
+}
+
+
+// ============================================================
+// 言語選択
+// ============================================================
+
+function drawLanguageScreen() {
+
+background(245);
+noStroke();
+
+fill(30);
+textAlign(CENTER, BASELINE);
+textSize(30);
+text(
+  "言語 / Language",
+  LEGACY_W / 2,
+  150
+);
+
+fill(95);
+textSize(15);
+text(
+  "実験で使用する言語を選択してください / Select the language for this experiment.",
+  LEGACY_W / 2,
+  205
+);
+
+function drawLanguageButton(
+button,
+value,
+label
+) {
+
+  const selected =
+    experimentLanguage === value;
+
+  fill(
+    selected
+    ? 45
+    : 235
+  );
+
+  noStroke();
+
+  rect(
+    button.x,
+    button.y,
+    button.w,
+    button.h,
+    10
+  );
+
+  fill(
+    selected
+    ? 255
+    : 45
+  );
+
+  textAlign(CENTER, CENTER);
+  textSize(18);
+
+  text(
+    label,
+    button.x + button.w / 2,
+    button.y + button.h / 2
+  );
+
+}
+
+drawLanguageButton(
+  LANGUAGE_JA_BUTTON,
+  "ja",
+  "日本語"
+);
+
+drawLanguageButton(
+  LANGUAGE_EN_BUTTON,
+  "en",
+  "English"
+);
+
+// 言語選択の直下にIDを配置する。入力はフォーカス・貼り付け対応のHTML欄。
+fill(45);
+textAlign(CENTER, BASELINE);
+textSize(18);
+text("参加者ID / Participant ID", LEGACY_W/2, 498);
+fill(105);
+textSize(13);
+text("IDを入力（氏名は入力しない） / Enter the assigned ID (not your name)", LEGACY_W/2, 604);
+
+if (
+languageValidationMessage
+) {
+
+  fill(165, 55, 55);
+  textAlign(CENTER, BASELINE);
+  textSize(13);
+
+  text(
+    languageValidationMessage,
+    LEGACY_W / 2,
+    629
+  );
+
+}
+
+const ready = experimentLanguage !== null && isValidParticipantId(readParticipantId());
+
+fill(
+  ready
+  ? 45
+  : 205
+);
+
+noStroke();
+
+rect(
+  LANGUAGE_CONTINUE_BUTTON.x,
+  LANGUAGE_CONTINUE_BUTTON.y,
+  LANGUAGE_CONTINUE_BUTTON.w,
+  LANGUAGE_CONTINUE_BUTTON.h,
+  10
+);
+
+fill(
+  ready
+  ? 255
+  : 135
+);
+
+textAlign(CENTER, CENTER);
+textSize(17);
+
+text(
+  experimentLanguage === "en"
+  ? "Continue"
+  : "次へ",
+  LANGUAGE_CONTINUE_BUTTON.x +
+  LANGUAGE_CONTINUE_BUTTON.w / 2,
+  LANGUAGE_CONTINUE_BUTTON.y +
+  LANGUAGE_CONTINUE_BUTTON.h / 2
+);
+
+textAlign(LEFT, BASELINE);
+
+}
+
+
+// ============================================================
+// 事前質問
+// ============================================================
+
+function getProfileOptionRect(
+index,
+y
+) {
+
+return {
+  x:
+    PROFILE_OPTION_START_X +
+    index *
+    (
+      PROFILE_OPTION_W +
+      PROFILE_OPTION_GAP
+    ),
+  y: y,
+  w: PROFILE_OPTION_W,
+  h: PROFILE_OPTION_H
+};
+
+}
+
+
+function getAgeOptions() {
+
+return [
+  ["under_18", ui("18歳未満", "Under 18")],
+  ["18_24", ui("18〜24歳", "18–24")],
+  ["25_plus", ui("25歳以上", "25 or older")],
+  ["prefer_not", ui("未回答", "Prefer not to say")]
+];
+
+}
+
+
+function getGenderOptions() {
+
+return [
+  ["male", ui("男性", "Man")],
+  ["female", ui("女性", "Woman")],
+  ["other", ui("その他", "Other")],
+  ["prefer_not", ui("回答しない", "Prefer not to say")]
+];
+
+}
+
+
+function getDesignExperienceOptions() {
+
+return [
+  ["none", ui("なし", "None")],
+  ["under_1y", ui("1年未満", "Less than 1 year")],
+  ["1_3y", ui("1〜3年", "1–3 years")],
+  ["4y_plus", ui("4年以上", "4 years or more")]
+];
+
+}
+
+
+function getPriorKnowledgeOptions() {
+
+return [
+  ["content_known", ui("内容まで知っていた", "Knew the effect")],
+  ["name_only", ui("名前だけ知っていた", "Knew the name only")],
+  ["unknown", ui("知らなかった", "Did not know it")],
+  ["unsure", ui("わからない", "Not sure")]
+];
+
+}
+
+
+function isParticipantProfileComplete() {
+
+return (
+  participantAgeGroup !== null &&
+  gender !== null &&
+  designExperience !== null
+);
+
+}
+
+
+function drawProfileChoiceRow(
+titleText,
+y,
+options,
+selectedValue
+) {
+
+noStroke();
+
+fill(45);
+textAlign(LEFT, BASELINE);
+textSize(16);
+
+text(
+  titleText,
+  PROFILE_OPTION_START_X,
+  y - 20
+);
+
+for (
+let i = 0;
+i < options.length;
+i++
+) {
+
+  const option =
+    options[i];
+
+  const r =
+    getProfileOptionRect(
+      i,
+      y
+    );
+
+  const selected =
+    selectedValue === option[0];
+
+  fill(
+    selected
+    ? 45
+    : 235
+  );
+
+  noStroke();
+
+  rect(
+    r.x,
+    r.y,
+    r.w,
+    r.h,
+    8
+  );
+
+  fill(
+    selected
+    ? 255
+    : 45
+  );
+
+  textAlign(
+    CENTER,
+    CENTER
+  );
+
+  textSize(12.5);
+
+  text(
+    option[1],
+    r.x + r.w / 2,
+    r.y + r.h / 2
+  );
+
+}
+
+textAlign(
+  LEFT,
+  BASELINE
+);
+
+}
+
+
+function getProfileChoiceAtMouse(
+y,
+options
+) {
+
+for (
+let i = 0;
+i < options.length;
+i++
+) {
+
+  const r =
+    getProfileOptionRect(
+      i,
+      y
+    );
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      r
+    )
+  ) {
+
+    return options[i][0];
+
+  }
+
+}
+
+return null;
+
+}
+
+
+function beginParticipantSession() {
+
+if (
+experimentLanguage === null ||
+!isParticipantProfileComplete()
+) {
+return;
+}
+
+initializeAnonymousSession();
+
+taskOrder =
+selectedTaskOrder === "bouba_first"
+? ["bouba", "kiki"]
+: ["kiki", "bouba"];
+
+currentTaskIndex = 0;
+currentTarget = taskOrder[0];
+
+taskResults = [];
+allRoundRecords = [];
+currentRoundRecords = [];
+allCandidateRecords = [];
+currentCandidateRecords = [];
+
+priorKnowledge = null;
+dataSavedAutomatically = false;
+lastSavedFileName = "";
+exportErrorMessage = "";
+savedExportFileNames = [];
+
+sessionStartedAtIso =
+new Date().toISOString();
+
+profileValidationMessage = "";
+
+// ROUND1の生成は「始める / Start」を押した時点で行う。
+screenMode = "intro";
+isTransitioning = false;
+
+redraw();
+
+}
+
+function drawParticipantProfileScreen() {
+
+background(245);
+
+noStroke();
+
+fill(30);
+textAlign(CENTER, BASELINE);
+textSize(28);
+
+text(
+  ui("事前質問", "Before the experiment"),
+  LEGACY_W / 2,
+  80
+);
+
+fill(95);
+textSize(13);
+
+text(
+  ui(
+    "以下の情報は、参加者の傾向を確認するために使用します。",
+    "The following information is used to describe participant characteristics."
+  ),
+  LEGACY_W / 2,
+  115
+);
+
+
+// 言語選択へ戻る
+fill(235);
+stroke(195);
+strokeWeight(1);
+
+rect(
+  PROFILE_BACK_BUTTON.x,
+  PROFILE_BACK_BUTTON.y,
+  PROFILE_BACK_BUTTON.w,
+  PROFILE_BACK_BUTTON.h,
+  8
+);
+
+noStroke();
+fill(55);
+textAlign(CENTER, CENTER);
+textSize(12.5);
+
+text(
+  ui("言語選択に戻る", "Back to language"),
+  PROFILE_BACK_BUTTON.x +
+  PROFILE_BACK_BUTTON.w / 2,
+  PROFILE_BACK_BUTTON.y +
+  PROFILE_BACK_BUTTON.h / 2
+);
+
+
+// 年齢群
+drawProfileChoiceRow(
+  ui("1. 年齢", "1. Age"),
+  PROFILE_AGE_Y,
+  getAgeOptions(),
+  participantAgeGroup
+);
+
+
+// 性別
+drawProfileChoiceRow(
+  ui("2. 性別", "2. Gender"),
+  PROFILE_GENDER_Y,
+  getGenderOptions(),
+  gender
+);
+
+
+// 造形経験
+drawProfileChoiceRow(
+  ui(
+    "3. デザイン・美術・造形を学んだ経験",
+    "3. Experience studying design, art, or visual/form-making"
+  ),
+  PROFILE_DESIGN_Y,
+  getDesignExperienceOptions(),
+  designExperience
+);
+
+
+if (
+profileValidationMessage
+) {
+
+  fill(165, 55, 55);
+  textAlign(CENTER, BASELINE);
+  textSize(13);
+
+  text(
+    profileValidationMessage,
+    LEGACY_W / 2,
+    750
+  );
+
+}
+
+
+const ready =
+isParticipantProfileComplete();
+
+fill(
+  ready
+  ? 45
+  : 205
+);
+
+noStroke();
+
+rect(
+  PROFILE_CONTINUE_BUTTON.x,
+  PROFILE_CONTINUE_BUTTON.y,
+  PROFILE_CONTINUE_BUTTON.w,
+  PROFILE_CONTINUE_BUTTON.h,
+  10
+);
+
+fill(
+  ready
+  ? 255
+  : 135
+);
+
+textAlign(CENTER, CENTER);
+textSize(17);
+
+text(
+  ui("説明画面へ", "Continue to instructions"),
+  PROFILE_CONTINUE_BUTTON.x +
+  PROFILE_CONTINUE_BUTTON.w / 2,
+  PROFILE_CONTINUE_BUTTON.y +
+  PROFILE_CONTINUE_BUTTON.h / 2
+);
+
+textAlign(LEFT, BASELINE);
+
+}
+
+
+// ============================================================
+// 実験説明画面
+// ============================================================
+
+function canReturnToProfileFromIntro() {
+
+return (
+  currentTaskIndex === 0 &&
+  taskResults.length === 0 &&
+  selectionHistory.length === 0 &&
+  taskStartedAtMs === null
+);
+
+}
+
+
+function drawIntroScreen() {
+
+background(245);
+
+if (
+canReturnToProfileFromIntro()
+) {
+
+  fill(235);
+  stroke(195);
+  strokeWeight(1);
+
+  rect(
+    INTRO_BACK_TO_PROFILE_BUTTON.x,
+    INTRO_BACK_TO_PROFILE_BUTTON.y,
+    INTRO_BACK_TO_PROFILE_BUTTON.w,
+    INTRO_BACK_TO_PROFILE_BUTTON.h,
+    8
+  );
+
+  noStroke();
+  fill(55);
+  textAlign(CENTER, CENTER);
+  textSize(13);
+
+  text(
+    ui("事前質問に戻る", "Back to questions"),
+    INTRO_BACK_TO_PROFILE_BUTTON.x +
+    INTRO_BACK_TO_PROFILE_BUTTON.w / 2,
+    INTRO_BACK_TO_PROFILE_BUTTON.y +
+    INTRO_BACK_TO_PROFILE_BUTTON.h / 2
+  );
+
+  textAlign(LEFT, BASELINE);
+
+}
+
+noStroke();
+
+fill(30);
+
+textAlign(
+  CENTER,
+  BASELINE
+);
+
+textSize(30);
+
+text(
+  ui("課題 ", "Task ") + (currentTaskIndex + 1) + " / 2",
+  LEGACY_W / 2,
+  72
+);
+
+textSize(26);
+text(
+  ui("「", "") + getTargetWordLabel() + ui("」の探索", " exploration"),
+  LEGACY_W / 2,
+  108
+);
+
+fill(80);
+
+textSize(17);
+
+text(
+  ui("言葉の音の響きに合う形を探します。決まった正解や見本の形はありません。", "Explore a shape that matches how the word sounds. There is no correct answer or reference shape."),
+  LEGACY_W / 2,
+  140
+);
+
+
+// ------------------------------------------------------------
+// 説明カード
+// ------------------------------------------------------------
+
+fill(255);
+
+stroke(220);
+
+strokeWeight(1);
+
+rect(
+  185,
+  165,
+  830,
+  610,
+  16
+);
+
+noStroke();
+
+textAlign(
+  LEFT,
+  BASELINE
+);
+
+const textX = 245;
+const numberX = 215;
+
+function drawInstructionItem(
+numberText,
+titleText,
+bodyText,
+y
+) {
+
+fill(45);
+
+textSize(17);
+
+text(
+  numberText,
+  numberX,
+  y
+);
+
+textStyle(
+  BOLD
+);
+
+text(
+  titleText,
+  textX,
+  y
+);
+
+textStyle(
+  NORMAL
+);
+
+fill(85);
+
+textSize(14);
+
+text(
+  bodyText,
+  textX,
+  y + 27
+);
+
+}
+
+
+// 1
+drawInstructionItem(
+  "1.",
+  ui("音の響きに合う形を選んでください", "Choose a shape that matches the sound"),
+  ui("言葉の意味を知る必要はありません。9つの中から音の印象に合うものを1つ選びます。", "You do not need to know the word. Choose one of nine shapes based on its sound."),
+  215
+);
+
+// 2
+drawInstructionItem(
+  "2.",
+  ui("選ぶたびに、図形は少しずつ変化していきます", "The shapes change gradually after each choice"),
+  ui("次の9つの図形が表示されたら、また最も「" + getTargetWordLabel() + "」らしいと思うものを選んでください。", "When the next nine shapes appear, choose the one that feels most like " + getTargetWordLabel() + " again."),
+  315
+);
+
+fill(105);
+textSize(13);
+text(
+  ui("今の形が一番よければ同じ形を選べます。途中で印象が変わっても構いません。", "You may keep the current shape. It is fine if your impression changes as you explore."),
+  textX,
+  370
+);
+
+// 3
+drawInstructionItem(
+  "3.",
+  ui("直前の選択をやり直せます", "You can redo your last selection"),
+  ui("右上の「↶ 直前の選択をやり直す」で、選択前の9候補に戻れます。", "Use the Undo button (top right) to return to the previous set of nine choices."),
+  430
+);
+
+// 4
+drawInstructionItem(
+  "4.",
+  ui("右側に、あなたが選んだ「現在の形」が表示されます", "Your current shape is shown on the right"),
+  ui("1回選択した後は、右側のボタンからいつでも自主終了できます。", "After your first selection, you can finish at any time using the button on the right."),
+  530
+);
+
+fill(105);
+textSize(13);
+text(
+  ui("これ以上選びたい形がなければ、途中でも終了できます。", "You may stop when you no longer wish to explore, even if the shape is not perfect."),
+  textX,
+  585
+);
+
+// 5
+drawInstructionItem(
+  "5.",
+  ui("変化が安定した場合は終了するか確認します", "You may be asked whether to finish when changes become small"),
+  ui("形の変化が小さいときも、自分で終了するか探索を続けるか選べます。", "When changes become small, you can decide whether to finish or keep searching."),
+  645
+);
+
+fill(70);
+
+textSize(14);
+
+textAlign(
+  CENTER,
+  BASELINE
+);
+
+text(
+  ui("完成形を最初から決める必要はありません。音から受ける印象で選んでください。", "You do not need a finished shape in mind. Choose based on the impression of the sound."),
+  LEGACY_W / 2,
+  730
+);
+
+fill(125);
+textSize(12);
+
+text(
+  ui("※ この実験画面はパソコンでの操作を前提としています。", "This experiment is designed for use on a computer."),
+  LEGACY_W / 2,
+  795
+);
+
+
+// ------------------------------------------------------------
+// 開始ボタン
+// ------------------------------------------------------------
+
+noStroke();
+
+fill(45);
+
+rect(
+  START_BUTTON.x,
+  START_BUTTON.y,
+  START_BUTTON.w,
+  START_BUTTON.h,
+  10
+);
+
+fill(255);
+
+textSize(18);
+
+textAlign(
+  CENTER,
+  CENTER
+);
+
+text(
+  ui("始める", "Start"),
+  START_BUTTON.x +
+  START_BUTTON.w / 2,
+  START_BUTTON.y +
+  START_BUTTON.h / 2
+);
+
+textAlign(
+  LEFT,
+  BASELINE
+);
+
+}
+
+
+function startExperiment() {
+
+generateFirstRound();
+roundStartedAtMs = Date.now();
+
+taskStartedAtMs = Date.now();
+taskEndedAtMs = null;
+
+screenMode =
+"selection";
+
+isTransitioning =
+false;
+
+redraw();
+
+}
+
+
+// ============================================================
+// 選択画面
+// ============================================================
+
+let sharedCardScale = 0.80;
+function drawSelectionScreen() {
+
+sharedCardScale=0.80;
+for(const s of shapes){
+ if(s&&s.parameters)sharedCardScale=Math.min(sharedCardScale,
+  fitScaleForShapeBox(s.parameters,CARD_WIDTH-24,CARD_HEIGHT-20,0.80));
+}
+noStroke();
+
+fill(30);
+
+textSize(22);
+
+text(
+ui("「", "") + getTargetWordLabel() + ui("」の形状探索", " shape search"),
+40,
+40
+);
+
+fill(100);
+
+textSize(13);
+
+text(
+ui("9つの図形から、最も「" + getTargetWordLabel() + "」らしいと思う図形を1つ選択してください", "Choose the one shape, from the nine, that feels most like " + getTargetWordLabel()),
+40,
+63
+);
+
+fill(55);
+textSize(15);
+text(
+  ui("選択 " + roundNumber + " 回目", "Choice " + roundNumber),
+  752,
+  45
+);
+
+// 現在の探索段階だけを示し、完成度や残り回数は表示しない。
+// 通過した段階は落ち着いた色、現在の段階は濃い色、
+// これからの段階は薄い色とし、パーセンテージ表示はしない。
+drawStageBar();
+
+for (
+let i = 0;
+i < SHAPE_COUNT;
+i++
+) {
+
+if (
+  shapes[i]
+) {
+
+  drawShapeCard(
+    shapes[i],
+    i
+  );
+
+}
+
+}
+
+
+drawCurrentShapePanel();
+
+drawUndoButton();
+
+}
+
+// Early / Middle / Late の内部段階を、説明的な名称や
+// 「収束度○%」を出さずに控えめな3区間バーで示す。
+// Lateでも「完成」ではないため、ラベルは常に「探索中」とする。
+function drawStageBar() {
+  const x = 1040, y = 58, segmentWidth = 101, gap = 7, h = 5;
+  const active = currentStage === "early" ? 0 : currentStage === "middle" ? 1 : 2;
+  push();
+  noStroke();
+  fill(108);
+  textSize(12);
+  textAlign(LEFT, BASELINE);
+  text(ui("探索中", "Exploring"), x, 43);
+  for (let i = 0; i < 3; i++) {
+    if (i < active) fill(157, 177, 173);          // 通過した区間
+    else if (i === active) fill(72, 128, 122);    // 現在の区間
+    else fill(225, 231, 229);                    // これからの区間
+    rect(x + i * (segmentWidth + gap), y, segmentWidth, h, 2.5);
+  }
+  pop();
+}
+
+// ============================================================
+// 現在の形
+//
+// 9候補とは別の確認領域として表示する。
+// ここに表示するのは「直前に実際に選択した形」であり、
+// 候補選択の固定位置にはしない。
+// ============================================================
+
+function calculateCurrentShapePreviewScale(p) {
+
+if (!p) {
+  return 1.0;
+}
+
+// 振幅・尖端性・伸長性から、安全側の表示サイズを見積もる。
+const amplitude =
+  constrain(
+    p.amplitude !== undefined ? p.amplitude : 0,
+    0,
+    1
+  );
+
+const safeRadius =
+  BASE_RADIUS * (1 + amplitude * 0.36) +
+  BASE_RADIUS * POINTEDNESS_RADIUS_GAIN * 0.5;
+
+const elongation =
+  constrain(
+    p.elongation !== undefined ? p.elongation : 0.5,
+    0,
+    1
+  );
+
+const signedElongation =
+  constrain(
+    (elongation - 0.5) *
+    2.0 *
+    ELONGATION_VISUAL_GAIN,
+    -1.0,
+    1.0
+  );
+
+const stretchX =
+  signedElongation >= 0
+  ? lerp(1.0, 2.00, signedElongation)
+  : lerp(1.0, 0.22, -signedElongation);
+
+const stretchY =
+  signedElongation >= 0
+  ? lerp(1.0, 0.22, signedElongation)
+  : lerp(1.0, 2.00, -signedElongation);
+
+const usableWidth =
+  CURRENT_SHAPE_PREVIEW.w - 34;
+
+const usableHeight =
+  CURRENT_SHAPE_PREVIEW.h - 34;
+
+const scaleX =
+  usableWidth /
+  max(1, safeRadius * stretchX * 2);
+
+const scaleY =
+  usableHeight /
+  max(1, safeRadius * stretchY * 2);
+
+// ベジェ曲線のふくらみも考え、10%余裕を取る。
+return min(
+  1.30,
+  scaleX,
+  scaleY
+) * 0.90;
+
+}
+
+
+function drawCurrentShapePanel() {
+
+fill(250);
+stroke(215);
+strokeWeight(1);
+
+rect(
+  CURRENT_SHAPE_PANEL.x,
+  CURRENT_SHAPE_PANEL.y,
+  CURRENT_SHAPE_PANEL.w,
+  CURRENT_SHAPE_PANEL.h,
+  12
+);
+
+noStroke();
+fill(35);
+textAlign(CENTER, BASELINE);
+textSize(20);
+
+text(
+  ui("現在の形", "Current shape"),
+  CURRENT_SHAPE_PANEL.x + CURRENT_SHAPE_PANEL.w / 2,
+  148
+);
+
+fill(105);
+textSize(12);
+
+text(
+  referenceShape
+  ? ui("直前にあなたが選んだ形です", "This is the shape you most recently selected")
+  : ui("まだ形は選ばれていません", "No shape has been selected yet"),
+  CURRENT_SHAPE_PANEL.x + CURRENT_SHAPE_PANEL.w / 2,
+  177
+);
+
+fill(255);
+stroke(225);
+strokeWeight(1);
+
+rect(
+  CURRENT_SHAPE_PREVIEW.x,
+  CURRENT_SHAPE_PREVIEW.y,
+  CURRENT_SHAPE_PREVIEW.w,
+  CURRENT_SHAPE_PREVIEW.h,
+  10
+);
+
+if (referenceShape) {
+
+  push();
+  translate(
+    CURRENT_SHAPE_PREVIEW.x + CURRENT_SHAPE_PREVIEW.w / 2,
+    CURRENT_SHAPE_PREVIEW.y + CURRENT_SHAPE_PREVIEW.h / 2
+  );
+  const previewScale =
+    calculateCurrentShapePreviewScale(
+      referenceShape
+    );
+
+  scale(previewScale);
+  drawGeneratedShape(referenceShape);
+  pop();
+
+}
+else {
+
+  noStroke();
+  fill(150);
+  textAlign(CENTER, CENTER);
+  textSize(13);
+
+  text(
+    ui("まず左の9つから\n最も近い形を選んでください", "First, choose the closest shape\nfrom the nine on the left"),
+    CURRENT_SHAPE_PREVIEW.x + CURRENT_SHAPE_PREVIEW.w / 2,
+    CURRENT_SHAPE_PREVIEW.y + CURRENT_SHAPE_PREVIEW.h / 2
+  );
+
+}
+
+noStroke();
+fill(95);
+textAlign(CENTER, BASELINE);
+textSize(12);
+
+if (referenceShape) {
+
+  text(
+    ui("右の形を見比べながら、\n次の9候補から選べます。", "Compare new options with this shape\nas you explore."),
+    CURRENT_SHAPE_PANEL.x + CURRENT_SHAPE_PANEL.w / 2,
+    616
+  );
+
+}
+else {
+
+  text(
+    ui("選択すると、ここに現在の形が表示されます。", "Your selected shape will appear here."),
+    CURRENT_SHAPE_PANEL.x + CURRENT_SHAPE_PANEL.w / 2,
+    616
+  );
+
+}
+
+drawSelfFinishButton();
+textAlign(LEFT, BASELINE);
+
+}
+
+
+// ============================================================
+// カード位置
+// ============================================================
+
+function createCardPositions() {
+
+const positions =
+new Array(SHAPE_COUNT);
+
+const centerX =
+CARD_START_X +
+(
+CARD_WIDTH +
+CARD_GAP_X
+);
+
+const centerY =
+CARD_START_Y +
+(
+CARD_HEIGHT +
+CARD_GAP_Y
+);
+
+positions[4] = {
+x: centerX,
+y: centerY
+};
+
+const outerPositions = [];
+
+for (
+let row = 0;
+row < ROWS;
+row++
+) {
+
+for (
+  let col = 0;
+  col < COLS;
+  col++
+) {
+
+  if (
+    row === 1 &&
+    col === 1
+  ) {
+
+    continue;
+
+  }
+
+  outerPositions.push({
+
+    x:
+      CARD_START_X +
+      col *
+      (
+        CARD_WIDTH +
+        CARD_GAP_X
+      ),
+
+    y:
+      CARD_START_Y +
+      row *
+      (
+        CARD_HEIGHT +
+        CARD_GAP_Y
+      )
+
+  });
+
+}
+
+}
+
+shuffle(
+outerPositions,
+true
+);
+
+let outerIndex = 0;
+
+for (
+let i = 0;
+i < SHAPE_COUNT;
+i++
+) {
+
+if (
+  i === 4
+) {
+
+  continue;
+
+}
+
+positions[i] =
+  outerPositions[
+    outerIndex
+  ];
+
+outerIndex++;
+
+}
+
+return positions;
+
+}
+
+// ============================================================
+// カード位置取得
+// ============================================================
+
+function getCardPosition(
+index
+) {
+
+if (
+!cardPositions[index]
+) {
+
+cardPositions =
+  createCardPositions();
+
+}
+
+return cardPositions[index];
+
+}
+
+// ============================================================
+// 初期化
+// ============================================================
+
+function generateFirstRound() {
+
+shapes = [];
+
+selectedIndex = -1;
+
+roundNumber = 1;
+
+currentStage = "early";
+
+middleStartRound = null;
+lateStartRound = null;
+
+earlyTransitionRound = null;
+earlyTransitionReason = null;
+earlyTransitionMovements = [];
+earlyTransitionVisualMovements = [];
+
+middleTransitionRound = null;
+middleTransitionReason = null;
+middleTransitionMovements = [];
+middleTransitionVisualMovements = [];
+
+middleSelectionHistory = [];
+lateSelectionHistory = [];
+preferenceConverged = false;
+
+referenceShape = null;
+
+selectionHistory = [];
+
+currentRoundRecords = [];
+currentCandidateRecords = [];
+wordLikenessRating = null;
+explorationControlRating = null;
+candidateChoiceEaseRating = null;
+selectionStrategy = null;
+taskStartedAtMs = null;
+taskEndedAtMs = null;
+
+finalShape = null;
+
+terminationType = null;
+terminationRound = null;
+convergenceContinueCount = 0;
+recoveryRoundsRemaining = 0;
+roundRecoveryActive = 0;
+roundStartedAtMs = null;
+currentChoiceElapsedMs = null;
+explorationControlRating = null;
+candidateChoiceEaseRating = null;
+selectionStrategy = null;
+lastAutoReviewSelectionCount = null;
+lateCheckinShown = false;
+autoReviewTrigger = null;
+acceptedAutoReviewTrigger = null;
+autoReviewEvents = [];
+
+decisionReason = null;
+decisionShape = null;
+screenMode = "intro";
+
+isTransitioning = false;
+
+undoStack = [];
+
+const seeds =
+shuffle(
+  createInitialSeeds().slice(),
+  true
+);
+
+// 初期候補もモデルBの輪郭安全性を確認する。
+for (const seed of seeds) {
+  if (!isModelBContourValid(seed)) {
+    throw new Error("モデルB: 初期形状に自己交差の疑いがあります。初期候補を確認してください。");
+  }
+}
+
+for (
+let i = 0;
+i < SHAPE_COUNT;
+i++
+) {
+
+shapes[i] = {
+
+  parameters:
+    seeds[i],
+
+  index:
+    i,
+
+  selected:
+    false,
+
+  source:
+    "initial"
+
+};
+
+}
+
+cardPositions =
+createCardPositions();
+
+}
+
+// ============================================================
+// 初期9形状を作成
+//
+// 初期形は両課題で共通。特定の語と形を結びつける意味づけはしない。
+// 9形状には極端な横長形を1つ含む。特徴量の厳密な均等配置ではない。
+//
+// 目的は、研究者が想定した典型形を入口に置くことではなく、
+// 形状空間の異なる領域を広くカバーする共通の初期集合を作ること。
+// ブーバ条件・キキ条件とも同じ9形状を用い、画面上の位置だけを
+// 毎課題ランダムに並べ替える。
+// ============================================================
+
+const INITIAL_PREVIEW_SPECS = [
+  {
+    elongation: 0.30,
+    cycles: 2,
+    amplitude: 0.14,
+    pointednessStrength: 0.08,
+    pointednessHarmonic: 3,
+    angularityBase: 0.50,
+    angularityVariation: 0.07,
+    anchorStrength: 0.34,
+    anchorHarmonic: 7,
+    phase: 0.15
+  },
+  {
+    elongation: 0.30,
+    cycles: 5,
+    amplitude: 0.27,
+    pointednessStrength: 0.32,
+    pointednessHarmonic: 8,
+    angularityBase: 0.76,
+    angularityVariation: 0.07,
+    anchorStrength: 0.10,
+    anchorHarmonic: 3,
+    phase: 0.63
+  },
+  {
+    elongation: 0.30,
+    cycles: 8,
+    amplitude: 0.40,
+    pointednessStrength: 0.20,
+    pointednessHarmonic: 5,
+    angularityBase: 0.24,
+    angularityVariation: 0.07,
+    anchorStrength: 0.22,
+    anchorHarmonic: 6,
+    phase: 1.11
+  },
+  {
+    elongation: 0.50,
+    cycles: 2,
+    amplitude: 0.27,
+    pointednessStrength: 0.20,
+    pointednessHarmonic: 6,
+    angularityBase: 0.76,
+    angularityVariation: 0.07,
+    anchorStrength: 0.10,
+    anchorHarmonic: 8,
+    phase: 1.57
+  },
+  {
+    elongation: 0.50,
+    cycles: 5,
+    amplitude: 0.40,
+    pointednessStrength: 0.08,
+    pointednessHarmonic: 3,
+    angularityBase: 0.24,
+    angularityVariation: 0.07,
+    anchorStrength: 0.22,
+    anchorHarmonic: 5,
+    phase: 2.05
+  },
+  {
+    elongation: 0.50,
+    cycles: 8,
+    amplitude: 0.14,
+    pointednessStrength: 0.32,
+    pointednessHarmonic: 9,
+    angularityBase: 0.50,
+    angularityVariation: 0.07,
+    anchorStrength: 0.34,
+    anchorHarmonic: 4,
+    phase: 2.53
+  },
+  {
+    elongation: 0.70,
+    cycles: 2,
+    amplitude: 0.40,
+    pointednessStrength: 0.32,
+    pointednessHarmonic: 7,
+    angularityBase: 0.24,
+    angularityVariation: 0.07,
+    anchorStrength: 0.22,
+    anchorHarmonic: 3,
+    phase: 3.01
+  },
+  {
+    elongation: 0.70,
+    cycles: 5,
+    amplitude: 0.14,
+    pointednessStrength: 0.20,
+    pointednessHarmonic: 4,
+    angularityBase: 0.50,
+    angularityVariation: 0.07,
+    anchorStrength: 0.34,
+    anchorHarmonic: 8,
+    phase: 3.49
+  },
+  {
+    elongation: 0.70,
+    cycles: 8,
+    amplitude: 0.27,
+    pointednessStrength: 0.08,
+    pointednessHarmonic: 2,
+    angularityBase: 0.76,
+    angularityVariation: 0.07,
+    anchorStrength: 0.10,
+    anchorHarmonic: 6,
+    phase: 3.97
+  }
+];
+
+function createInitialSeeds() {
+
+  const result = [];
+
+  for (
+    let i = 0;
+    i < INITIAL_PREVIEW_SPECS.length;
+    i++
+  ) {
+    // 8番目の候補だけ、既存99パラメータによる細長い輪郭に置き換える。
+    // 意味（ブーバ／キキ）による使い分けは行わない。
+    result.push(i === 7
+      ? buildV22LineLikeInitialShape()
+      : buildInitialPreviewShape(INITIAL_PREVIEW_SPECS[i]));
+  }
+
+  return result;
+}
+
+// 初期9形状のうち1つを、極端に横長の閉じた形にする。
+// 描画係数を変えず、伸長性・振幅・尖端性・角度性・アンカー配置の
+// 既存パラメータのみで生成する（99パラメータのまま）。
+// 正円や「ブーバ型」「キキ型」などの意味的な初期刺激は追加しない。
+function buildV22LineLikeInitialShape() {
+  const profile = [];
+  for (let i = 0; i < NUM_ANCHORS; i++) {
+    const theta = TWO_PI * i / NUM_ANCHORS;
+    // 水平方向へ伸び、上下方向を抑えた、線状に近い滑らかな輪郭。
+    profile.push(clamp01(0.5 + 0.49 * Math.cos(2 * theta)
+                          + 0.09 * Math.cos(4 * theta)));
+  }
+  return {
+    elongation: 0.999,
+    frequency: 0,
+    amplitude: 0,
+    pointednessProfile: normalizePointednessProfile(profile),
+    angularityProfile: new Array(NUM_ANCHORS).fill(0.10),
+    anchorOffsetProfile: new Array(NUM_ANCHORS).fill(0.5)
+  };
+}
+
+function buildInitialPreviewShape(spec) {
+
+  const frequency =
+    clamp01(
+      (spec.cycles - 1) / 9
+    );
+
+  return {
+    elongation: spec.elongation,
+    frequency: frequency,
+    amplitude: spec.amplitude,
+    pointednessProfile:
+      buildInitialPointednessProfile(
+        spec.pointednessStrength,
+        spec.pointednessHarmonic,
+        spec.phase
+      ),
+    angularityProfile:
+      buildInitialAngularityProfile(
+        spec.angularityBase,
+        spec.angularityVariation,
+        spec.pointednessHarmonic,
+        spec.phase
+      ),
+    anchorOffsetProfile:
+      buildInitialAnchorOffsetProfile(
+        spec.anchorStrength,
+        spec.anchorHarmonic,
+        spec.phase
+      )
+  };
+}
+
+function buildNeutralAnchorOffsetProfile() {
+
+  return new Array(
+    NUM_ANCHORS
+  ).fill(0.5);
+}
+
+function buildInitialPointednessProfile(
+  strength,
+  harmonic,
+  phase
+) {
+
+  const result = [];
+
+  for (let i = 0; i < NUM_ANCHORS; i++) {
+    const angle =
+      TWO_PI * i / NUM_ANCHORS;
+
+    const primary =
+      sin(
+        angle * harmonic +
+        phase
+      );
+
+    const secondary =
+      sin(
+        angle * max(2, harmonic - 2) -
+        phase * 0.7
+      );
+
+    const local =
+      0.5 +
+      strength * primary +
+      strength * 0.34 * secondary;
+
+    result.push(
+      clamp01(local)
+    );
+  }
+
+  return normalizePointednessProfile(
+    result
+  );
+}
+
+function buildInitialAngularityProfile(
+  base,
+  variation,
+  harmonic,
+  phase
+) {
+
+  const result = [];
+
+  for (let i = 0; i < NUM_ANCHORS; i++) {
+    const angle =
+      TWO_PI * i / NUM_ANCHORS;
+
+    const local =
+      base +
+      variation *
+      cos(
+        angle * max(2, harmonic) +
+        phase * 0.8
+      );
+
+    result.push(
+      clamp01(local)
+    );
+  }
+
+  return result;
+}
+
+function buildInitialAnchorOffsetProfile(
+  strength,
+  harmonic,
+  phase
+) {
+
+  const result = [];
+
+  for (let i = 0; i < NUM_ANCHORS; i++) {
+    const angle =
+      TWO_PI * i / NUM_ANCHORS;
+
+    const primary =
+      sin(
+        angle * harmonic +
+        phase * 0.6
+      );
+
+    const secondary =
+      cos(
+        angle * max(2, harmonic - 1) -
+        phase
+      );
+
+    const local =
+      0.5 +
+      strength *
+      (
+        0.72 * primary +
+        0.28 * secondary
+      );
+
+    result.push(
+      clamp01(local)
+    );
+  }
+
+  return result;
+}
+
+
+// ============================================================
+// 次ROUND生成
+// ============================================================
+
+
+// 32アンカーの位置に沿って局所的な変形を加えるための重み関数。
+function localGaussianBump(index, center, sigma) {
+  const gap = abs(index - center);
+  const periodicGap = min(gap, NUM_ANCHORS - gap);
+  return Math.exp(-0.5 * Math.pow(periodicGap / sigma, 2));
+}
+
+// 現行のMiddle・Late候補生成に使う探索幅。
+// Middle: 全体/局所/複合 0.35。Late: 全体・複合0.20、局所0.15。
+// Earlyは別の混合率スケジュールで変化幅を決める。
+const STAGE_WIDTH = {
+  global: [0.40,0.35,0.20],
+  local: [0.40,0.35,0.15],
+  compound: [0.40,0.35,0.20]
+};
+
+function stageWidth(stage,role){
+  const ix=stage==='early'?0:stage==='middle'?1:2;
+  return STAGE_WIDTH[role][ix];
+}
+
+// 局所変形：尖端性・角度性・アンカー配置のいずれか一群だけを動かす。
+function localShapeCandidate(base, role, sign, center, width, delta) {
+  const p = cloneParameters(base);
+  const bump = Array.from({length: NUM_ANCHORS}, (_, i) => localGaussianBump(i, center, width));
+  if (role === "pointedness") {
+    const mean = bump.reduce((a,b) => a + b, 0) / NUM_ANCHORS;
+    p.pointednessProfile = normalizePointednessProfile(
+      base.pointednessProfile.map((v,i)=>clamp01(v + sign * delta * (bump[i] - mean)))
+    );
+    // 尖端性の候補は角度性に触れない。
+    // 尖端性＋角度性の同時操作は複合変化候補だけが担当する。
+  } else if (role === "angularity") {
+    p.angularityProfile = base.angularityProfile.map((v,i)=>
+      clamp01(v + sign * delta * bump[i]));
+  } else if (role === "anchor") {
+    p.anchorOffsetProfile = base.anchorOffsetProfile.map((v,i)=>
+      clamp01(v + sign * delta * bump[i]));
+  }
+  return p;
+}
+
+// Middle・Late：角度性の変化が輪郭に現れる局所位置を調べる。
+function matchedContourChange(referencePoints, proposed) {
+  const points = modelBContourPoints(proposed, 4); // 32区間×4点
+  if(!points || points.length!==referencePoints.length)return -1;
+  let sum=0;
+  for(let i=0;i<points.length;i++){
+    const dx=points[i].x-referencePoints[i].x;
+    const dy=points[i].y-referencePoints[i].y;
+    sum+=dx*dx+dy*dy;
+  }
+  return Math.sqrt(sum/points.length)/BASE_RADIUS;
+}
+function pickVisibleAngularityPair(base,localMix,validCandidate,record,roleMin) {
+  const widthMin=2.2,widthMax=4.4,delta=localMix*ANGULARITY_LOCAL_GAIN;
+  const referencePoints=modelBContourPoints(base,4);
+  if(!referencePoints)return false;
+  const options=[];
+  for(let trial=0;trial<ANGULARITY_TRIAL_CENTERS;trial++){
+    const center=floor(random(NUM_ANCHORS));
+    const width=random(widthMin,widthMax);
+    const minus=localShapeCandidate(base,'angularity',-1,center,width,delta);
+    const plus=localShapeCandidate(base,'angularity',+1,center,width,delta);
+    const dm=matchedContourChange(referencePoints,minus);
+    const dp=matchedContourChange(referencePoints,plus);
+    if(dm<0||dp<0)continue;
+    // 一方向だけ強く、反対はほぼ同じ形になる場所は避ける。
+    const score=Math.min(dm,dp)+0.12*Math.max(dm,dp);
+    options.push({center,width,minus,plus,score});
+  }
+  options.sort((a,b)=>b.score-a.score);
+  for(let k=0;k<Math.min(ANGULARITY_MAX_VALIDATIONS,options.length);k++){
+    const o=options[k];
+    if(!validCandidate(o.minus,'angularity')||!validCandidate(o.plus,'angularity'))continue;
+    if(parameterDistance(o.minus,o.plus)<roleMin)continue;
+    record(o.minus,'angularity',{center:o.center,width:o.width,delta,sign:-1,pairAligned:true,v19Focused:true});
+    record(o.plus,'angularity',{center:o.center,width:o.width,delta,sign:1,pairAligned:true,v19Focused:true});
+    return true;
+  }
+  return false;
+}
+
+function generateMiddleLateCandidates(base,stage,round) {
+  const recoveryWidthBoost = recoveryRoundsRemaining > 0 ? RECOVERY_WIDTH_MULTIPLIER : 1;
+  const globalMix=Math.min(0.65, stageWidth(stage,"global") * recoveryWidthBoost);
+  const localMix=stageWidth(stage,"local");
+  const compoundMix=Math.min(0.65, stageWidth(stage,"compound") * recoveryWidthBoost);
+  const accepted=[base];
+  const output=[];
+  const roles=['global','pointedness','pointedness','angularity','angularity','anchor','compound','compound'];
+  const perRoleMin={global:0.008,pointedness:0.008,angularity:0.003,anchor:0.006,compound:0.015};
+
+  // 最初に安価な99パラメータの距離で除外し、必要なものだけ768点の自己交差検査。
+  function validCandidate(candidate,role) {
+    if(!candidate)return false;
+    const distMin=perRoleMin[role];
+    for(const prior of accepted){
+      if(parameterDistance(candidate,prior)<distMin)return false;
+    }
+    return isModelBContourValid(candidate);
+  }
+  function record(candidate,role,extra) {
+    output.push({parameters:candidate,role,...extra});
+    accepted.push(candidate);
+  }
+  function pick(role,create,limit=6) {
+    for(let trial=0;trial<limit;trial++){
+      const option=create(trial);
+      if(option && validCandidate(option.parameters,role)){
+        record(option.parameters,role,option.extra||{});
+        return true;
+      }
+    }
+    return false;
+  }
+  const axes=['elongation','frequency','amplitude'];
+  const firstAxis=(round-1)%3;
+  const gotGlobal=pick('global',(trial)=>{
+    const axis=axes[(firstAxis+Math.floor(trial/2))%3];
+    const sign=trial%2===0?1:-1;
+    const parameters=cloneParameters(base);
+    parameters[axis]=clamp01(base[axis]+sign*globalMix*0.5);
+    return {parameters,extra:{globalAxis:axis,sign}};
+  },6);
+  if(!gotGlobal)throw new Error('候補生成: 全体変形を生成できません');
+
+  // 正負ペアを優先。成立しない場合は同じ特徴群で個別に再試行。
+  // 最大4ペア + 個別最大8回で、45×2回の全輪郭探索を廃止。
+  function localPair(role,widthRange,intensity) {
+    const delta=localMix*intensity;
+    let paired=false;
+    for(let trial=0;trial<4;trial++){
+      const center=floor(random(NUM_ANCHORS));
+      const width=random(widthRange[0],widthRange[1]);
+      const minus=localShapeCandidate(base,role,-1,center,width,delta);
+      const plus=localShapeCandidate(base,role,1,center,width,delta);
+      if(!validCandidate(minus,role) || !validCandidate(plus,role))continue;
+      if(parameterDistance(minus,plus)<perRoleMin[role])continue;
+      record(minus,role,{center,width,delta,sign:-1,pairAligned:true});
+      record(plus,role,{center,width,delta,sign:1,pairAligned:true});
+      paired=true;
+      break;
+    }
+    if(paired)return;
+    for(const requestedSign of [-1,1]) {
+      const ok=pick(role,(trial)=>{
+        const center=floor(random(NUM_ANCHORS));
+        const width=random(widthRange[0],widthRange[1]);
+        // 飽和すると元の方向は動かない。候補の「役割」は変えず符号だけ補正。
+        const actualSign=trial<4?requestedSign:-requestedSign;
+        const scaledDelta=role==='angularity'?delta:delta*(trial===7?0.40:trial===6?0.65:1);
+        // 角度性は局所位置の選択に失敗した場合も強さ2.50を維持する。
+        return {parameters:localShapeCandidate(base,role,actualSign,center,width,scaledDelta),
+                extra:{center,width,delta:scaledDelta,sign:actualSign,pairAligned:false}};
+      },8);
+      if(!ok)throw new Error('候補生成: '+role+' の有効候補が見つかりません');
+    }
+  }
+  localPair('pointedness',[1.1,3.0],0.95);
+  // 角度性はアンカーの移動を伴わないため、比較しやすいよう隣接する
+  // 5～10点をまとめて変更。尖端性profileは変更しない。
+  if(!pickVisibleAngularityPair(base,localMix,validCandidate,record,perRoleMin.angularity))
+    localPair('angularity',[2.2,4.4],ANGULARITY_LOCAL_GAIN);
+  const gotAnchor=pick('anchor',(trial)=>{
+    const center=floor(random(NUM_ANCHORS));
+    const width=random(1.4,4.2);
+    const sign=trial<4?(random()<0.5?-1:1):(trial%2===0?1:-1);
+    const delta=localMix*0.70*(trial>=6?0.65:1);
+    return {parameters:localShapeCandidate(base,'anchor',sign,center,width,delta),
+            extra:{center,width,delta,sign}};
+  },8);
+  if(!gotAnchor)throw new Error('候補生成: アンカー候補が生成できません');
+
+  function compoundProposal(trial){
+    const parameters=mixShapeParameters(base,createStructuredRandomShape(),compoundMix);
+    // 複合変化のみ、尖端性＋角度性を同じ箇所で同時に変化させてよい。
+    if(trial%2===0){
+      const center=floor(random(NUM_ANCHORS)),width=random(1.0,3.0);
+      const bump=Array.from({length:NUM_ANCHORS},(_,i)=>localGaussianBump(i,center,width));
+      const direction=random()<0.5?1:-1;
+      const shift=localMix*0.55;
+      const mean=bump.reduce((a,b)=>a+b,0)/NUM_ANCHORS;
+      parameters.pointednessProfile=normalizePointednessProfile(parameters.pointednessProfile.map((v,i)=>clamp01(v+direction*shift*(bump[i]-mean))));
+      parameters.angularityProfile=parameters.angularityProfile.map((v,i)=>clamp01(v+shift*bump[i]));
+    }
+    return {parameters};
+  }
+  for(let n=0;n<2;n++){
+    if(!pick('compound',compoundProposal,7))
+      throw new Error('候補生成: 複合候補が生成できません');
+  }
+  if(output.length!==8 || output.some((item,i)=>item.role!==roles[i]))
+    throw new Error('候補生成: 候補の役割または数が不正です');
+  return output;
+}
+
+// Early：選択形状と多方向の目標形状の間を連続補間する。
+function interpolateShapeParameters(a,b,t){
+  t=Math.max(0,Math.min(1,t));
+  const p=cloneParameters(a);
+  for(const k of ['elongation','frequency','amplitude']) p[k]=clamp01(a[k]*(1-t)+b[k]*t);
+  for(const k of ['pointednessProfile','angularityProfile','anchorOffsetProfile'])
+    p[k]=a[k].map((v,i)=>clamp01(v*(1-t)+b[k][i]*t));
+  p.pointednessProfile=normalizePointednessProfile(p.pointednessProfile);
+  return p;
+}
+// Earlyの混合率はR2〜R6で連続的に小さくする。
+// 固定の正円や極端な複雑形は変化先として強制しない。
+function earlyProgress(round){
+  // 最初の9候補からの選択を第1ROUNDと数える。Early最短5回。
+  // R2〜R6で幅を滑らかに縮め、R6以降はMiddle相当の幅を維持。
+  return Math.max(0,Math.min(1,(round-2)/4));
+}
+function earlyBlendSchedule(round){
+  const t=earlyProgress(round);
+  const u=(1-Math.cos(Math.PI*t))/2;
+  return {mix:EARLY_BLEND_START*(1-u)+EARLY_BLEND_END*u,
+          progress:t};
+}
+// 同じ初期9図形を繰り返さず、毎ROUNDで異なる8つの目標輪郭を生成する。
+// 各目標は「単純〜複雑」を連続値0〜1で調整し、どれも完全な正円には固定しない。
+// 現在形と目標形を補間するので、今回選んだ形は次のROUNDの基準として残る。
+function createVariedEarlyTarget(complexity){
+  const p=createStructuredRandomShape();
+  const level=Math.max(0,Math.min(1,complexity));
+  // 低い側も振幅0・尖端性全0.5・アンカー等間隔へ固定しない。
+  p.amplitude=clamp01(0.12+0.70*level);
+  p.pointednessProfile=normalizePointednessProfile(p.pointednessProfile.map(v=>
+    clamp01(0.5+(v-0.5)*(0.55+0.90*level))));
+  p.angularityProfile=p.angularityProfile.map(v=>clamp01(0.15+(0.50+0.25*level)*v));
+  return p;
+}
+// 前回形の角や膨らみを残したまま局所的に発展させる。
+// これは生成に追加した特徴量ではなく、既存99パラメータでどこを動かすかを
+// 決めるためだけの一時的な目安。人間の「尖り」の知覚を代表しない。
+function anchorBendingValues(base) {
+  const pts=modelBContourPoints(base,4);
+  if(!pts || pts.length!==NUM_ANCHORS*4) return Array(NUM_ANCHORS).fill(0);
+  const turns=[];
+  for(let i=0;i<NUM_ANCHORS;i++){
+    const cur=pts[i*4], prev=pts[((i-1+NUM_ANCHORS)%NUM_ANCHORS)*4],
+          next=pts[((i+1)%NUM_ANCHORS)*4];
+    const ax=cur.x-prev.x,ay=cur.y-prev.y,bx=next.x-cur.x,by=next.y-cur.y;
+    turns.push(Math.abs(Math.atan2(ax*by-ay*bx,ax*bx+ay*by)));
+  }
+  return turns;
+}
+function refineSelectedShape(base,round,slot,accepted,progress){
+  const turns=anchorBendingValues(base);
+  const ranked=Array.from({length:NUM_ANCHORS},(_,i)=>i)
+    .sort((a,b)=>turns[b]-turns[a]);
+  // 最大の曲がりだけを繰り返さず、変形位置を分散する。
+  // 曲率が小さい形でも、既存形の形態的連続性を保って変化できる。
+  let best=null,bestScore=-Infinity;
+  const scale=1-0.57*progress;
+  for(let trial=0;trial<9;trial++){
+    const pick=(slot*3+trial*5)%Math.min(NUM_ANCHORS,16);
+    const center=ranked[pick];
+    const width=1.2+random(0.7,2.5);
+    const sign=base.pointednessProfile[center]>=0.5 ? 1 : -1;
+    const p=cloneParameters(base);
+    const bump=Array.from({length:NUM_ANCHORS},(_,i)=>localGaussianBump(i,center,width));
+    // ベジェの角を強めつつ、突出／窪みが既にある方向にだけ少し変える。
+    // 正円や他の固定テンプレートへ補間しない。
+    const angularDelta=(0.19+0.10*slot+0.11*random())*scale;
+    p.angularityProfile=p.angularityProfile.map((v,i)=>clamp01(v+angularDelta*bump[i]));
+    const localDelta=(0.08+0.045*slot+0.10*random())*scale;
+    const mean=bump.reduce((s,x)=>s+x,0)/NUM_ANCHORS;
+    p.pointednessProfile=normalizePointednessProfile(
+      p.pointednessProfile.map((v,i)=>clamp01(v+sign*localDelta*(bump[i]-mean))));
+    if(slot===1){
+      const anchorSign=trial%2 ? 1 : -1;
+      p.anchorOffsetProfile=p.anchorOffsetProfile.map((v,i)=>
+        clamp01(v+anchorSign*0.16*scale*bump[i]));
+    }
+    if(slot===2){
+      p.amplitude=clamp01(base.amplitude+(trial%2?-1:1)*0.11*scale);
+    }
+    const distance=minimumCandidateDistinctness(p,accepted);
+    if(distance<0.005 || !isModelBContourValid(p))continue;
+    const newTurns=anchorBendingValues(p);
+    // 複雑な現在形では尖りが全面的に弱くなる変形を優先しない。
+    // この計測値は候補の事後検査としてのみ使用。
+    const before=turns.slice().sort((a,b)=>b-a).slice(0,8).reduce((a,b)=>a+b,0)/8;
+    const after=newTurns.slice().sort((a,b)=>b-a).slice(0,8).reduce((a,b)=>a+b,0)/8;
+    const gain=after-before;
+    const score=Math.min(distance,0.055)*1.5+gain*0.65;
+    if(score>bestScore){best={parameters:p,role:'early_contour_refinement'};bestScore=score;}
+    // はっきり違っていて、かつ角や突起が弱まらない候補なら十分。
+    if(distance>0.017 && gain>=-0.003)break;
+  }
+  return best;
+}
+function generateEarlyCandidates(base,round){
+  const widths=earlyBlendSchedule(round);
+  const maxBlend=widths.mix;
+  const output=[],accepted=[base];
+  const levels=[0.10,0.22,0.34,0.46,0.58,0.70,0.82,0.94];
+  const fractions=[0.58,0.68,0.78,0.88,0.95,1.00,0.90,0.82];
+  // 9候補のうち1つは「前回形」、残り8つの中で3つは現状の輪郭を
+  // 直接変化させ、5つは遠い輪郭への方向転換も可能な候補とする。
+  // 利用者画面に分類表示はしない（既存3段階の追加はしない）。
+  const refineSlots=[1,4,6];
+  for(let i=0;i<8;i++){
+    const refineSlot=refineSlots.indexOf(i);
+    if(refineSlot>=0){
+      const local=refineSelectedShape(base,round,refineSlot,accepted,widths.progress);
+      if(local){accepted.push(local.parameters);output.push(local);continue;}
+    }
+    const level=levels[i];
+    const requestedMix=maxBlend*fractions[i];
+    let best=null,bestDistance=-1,bestMix=0;
+    for(let attempt=0;attempt<4;attempt++){
+      const target=createVariedEarlyTarget(level);
+      const ratio=requestedMix*(attempt===3?0.82:1);
+      const candidate=interpolateShapeParameters(base,target,ratio);
+      const distance=minimumCandidateDistinctness(candidate,accepted);
+      if(distance<0.004 || distance<=bestDistance)continue;
+      if(!isModelBContourValid(candidate))continue;
+      best=candidate;bestDistance=distance;bestMix=ratio;
+      if(distance>=Math.max(0.012,0.028*(1-widths.progress)+0.006*widths.progress))break;
+    }
+    if(!best){
+      for(let j=0;j<5&&!best;j++){
+        const target=createVariedEarlyTarget(level);
+        const ratio=requestedMix*(0.70-0.10*j);
+        const candidate=interpolateShapeParameters(base,target,ratio);
+        if(isModelBContourValid(candidate)){
+          best=candidate;bestMix=ratio;
+        }
+      }
+    }
+    if(!best)throw new Error('初期候補生成: Earlyの候補生成に失敗しました');
+    accepted.push(best);
+    output.push({parameters:best,role:'early_continuum',
+      continuumPosition:level,continuumBlend:bestMix,continuumSide:'varied'});
+  }
+  if(output.length!==8)throw new Error('初期候補生成: Earlyは8候補である必要があります');
+  return output;
+}
+
+// 候補生成時の類似判定には32点の軽量輪郭距離を使用。
+// 段階移行と終了確認には別の128点輪郭距離を使用。
+function fastCandidateContourDistance(a,b) {
+  if(a===b)return 0;
+  const aa=uniformContourSamples(a), bb=uniformContourSamples(b);
+  if(!aa||!bb)return Infinity;
+  function directed(x,y){
+    let total=0;
+    for(let i=0;i<128;i+=4){
+      const p=x[i];let best=Infinity;
+      for(let j=0;j<128;j+=4){
+        const s=y[j], t=y[(j+4)%128];
+        const dx=t.x-s.x,dy=t.y-s.y;
+        const den=dx*dx+dy*dy;
+        const h=den>1e-12?Math.max(0,Math.min(1,((p.x-s.x)*dx+(p.y-s.y)*dy)/den)):0;
+        const ex=p.x-s.x-h*dx,ey=p.y-s.y-h*dy;
+        best=Math.min(best,ex*ex+ey*ey);
+      }
+      total+=best;
+    }
+    return total/32;
+  }
+  return Math.sqrt((directed(aa,bb)+directed(bb,aa))/2)/BASE_RADIUS;
+}
+function minimumCandidateDistinctness(shape,otherShapes){
+  let m=Infinity;
+  for(const other of otherShapes) m=Math.min(m,fastCandidateContourDistance(shape,other));
+  return m;
+}
+// 各役割ごとに求める輪郭上の差は異なる。小さな調整候補を強制的に大きくしない。
+const MIN_CANDIDATE_CONTOUR_GAP = {global:0.010, pointedness:0.006,
+  angularity:0.0018, anchor:0.005, compound:0.012};
+function regenerateCandidateSameRole(base,old,stage,round,trial){
+  const role=old.role;
+  const local=stageWidth(stage,'local');
+  const global=stageWidth(stage,'global')*(recoveryRoundsRemaining>0?RECOVERY_WIDTH_MULTIPLIER:1);
+  const compound=stageWidth(stage,'compound')*(recoveryRoundsRemaining>0?RECOVERY_WIDTH_MULTIPLIER:1);
+  if(role==='global'){
+    const axes=['elongation','frequency','amplitude'];
+    const axis=axes[(round+trial)%3],sign=trial%2?-1:1;
+    const parameters=cloneParameters(base);
+    parameters[axis]=clamp01(parameters[axis]+sign*Math.min(0.65,global)*0.5);
+    return {parameters,role,globalAxis:axis,sign};
+  }
+  if(role==='compound'){
+    return {parameters:mixShapeParameters(base,createStructuredRandomShape(),Math.min(0.65,compound)),role};
+  }
+  const ranges={pointedness:[1.1,3.0],angularity:[2.2,4.4],anchor:[1.4,4.2]};
+  const strengths={pointedness:0.95,angularity:ANGULARITY_LOCAL_GAIN,anchor:0.70};
+  const span=ranges[role];if(!span)return null;
+  const center=floor(random(NUM_ANCHORS)), width=random(span[0],span[1]);
+  const sign=trial%2?-1:1;
+  const delta=local*strengths[role];
+  return {parameters:localShapeCandidate(base,role,sign,center,width,delta),role,center,width,sign,delta};
+}
+function improveMiddleLateCandidateVariety(base,candidates,stage,round){
+  const out=candidates.slice();
+  // 最も似ている候補を先に検討。採用時も同じ役割であることを厳格に守る。
+  const close=[];
+  for(let i=0;i<out.length;i++){
+    const others=[base,...out.filter((x,j)=>j!==i).map(x=>x.parameters)];
+    const d=minimumCandidateDistinctness(out[i].parameters,others);
+    const ratio=d/(MIN_CANDIDATE_CONTOUR_GAP[out[i].role]||0.005);
+    if(ratio<1)close.push({index:i,ratio});
+  }
+  close.sort((a,b)=>a.ratio-b.ratio);
+  let attempted=0;
+  for(const item of close){
+    if(attempted>=MAX_REPLACEMENTS_PER_ROUND)break;
+    attempted++;
+    const ix=item.index, prior=out[ix];
+    const others=[base,...out.filter((x,j)=>j!==ix).map(x=>x.parameters)];
+    let best=prior;
+    let bestDist=minimumCandidateDistinctness(prior.parameters,others);
+    for(let trial=0;trial<REPLACEMENT_TRIALS;trial++){
+      const alt=regenerateCandidateSameRole(base,prior,stage,round,trial);
+      if(!alt||parameterDistance(alt.parameters,base)<0.002)continue;
+      const d=minimumCandidateDistinctness(alt.parameters,others);
+      if(d<=bestDist*1.15||d<=0.00001)continue;
+      if(!isModelBContourValid(alt.parameters))continue;
+      best=alt;bestDist=d;
+    }
+    out[ix]=best;
+  }
+  return out;
+}
+
+// 各ROUND：選択中の形を基準に8候補を生成し、同じ形1枚を加えて9択にする。
+function generateNextRound() {
+  if (!referenceShape) return;
+  const raw = currentStage === 'early'
+    ? generateEarlyCandidates(referenceShape,roundNumber)
+    : generateMiddleLateCandidates(referenceShape,currentStage,roundNumber);
+  // Earlyでは輪郭の連続性を保ち、Middle/Lateでは似すぎた候補を同じ役割内で再生成。
+  const next = currentStage === 'early'
+    ? raw : improveMiddleLateCandidateVariety(referenceShape,raw,currentStage,roundNumber);
+  roundRecoveryActive = recoveryRoundsRemaining > 0 ? 1 : 0;
+  if(recoveryRoundsRemaining>0)recoveryRoundsRemaining--;
+  roundStartedAtMs = Date.now();
+  generatedCandidatesForRound = next.map(x=>x.parameters);
+  const previousPosition = floor(random(SHAPE_COUNT));
+  shapes = new Array(SHAPE_COUNT);
+  let pos=0;
+  for(let i=0;i<SHAPE_COUNT;i++) {
+    if(i===previousPosition) {
+      shapes[i]={parameters:cloneParameters(referenceShape),index:i,selected:false,source:"previous",generationRole:"previous"};
+    } else {
+      const item=next[pos++];
+      shapes[i]={parameters:item.parameters,index:i,selected:false,source:"generated",generationRole:item.role,
+        generationCenter:item.center,generationWidth:item.width,generationDelta:item.delta,
+        generationSign:item.sign,generationTemplateIndex:item.templateIndex ?? null,
+        generationContinuumPosition:item.continuumPosition ?? null,
+        generationContinuumBlend:item.continuumBlend ?? null};
+    }
+  }
+  cardPositions = createCardPositions();
+  selectedIndex = -1;
+}
+
+
+// ============================================================
+// 候補生成
+//
+// 毎候補ごとに「構造化ランダム形状 R」を1つ作る。
+// ただしRそのものへ近づけるのではなく、
+// Rを0.5中心の変化方向として選好中心Pへ加える。
+//
+// candidate = P + lambda * (R - 0.5)
+//
+// これにより、選好中心が低値・高値に寄っていても、
+// 可能な範囲で両方向へ同程度の探索を続けられる。
+//
+// R は32点完全ランダムではなく、
+// 1〜10周期の大域輪郭と、複数の滑らかな周期成分からなる
+// 尖端性・角度性・アンカー配置プロファイルで構成する。
+// ============================================================
+
+// 1ラウンド内の候補重複を避けるための一時状態
+let generatedCandidatesForRound = [];
+
+// ============================================================
+// 次候補の生成中心
+//
+// 次ROUNDの8候補は、前回実際に選択した形状 referenceShape を
+// 直接の探索中心として生成する。
+// これにより「この形が近い」と選んだ形の周辺を、そのまま次ROUNDで掘り下げられる。
+//
+// 候補生成中心は常に直前の実選択形状 referenceShape とする。
+// ============================================================
+
+// ============================================================
+// 構造化した変形方向を生成するための補助関数。
+// ============================================================
+
+// ============================================================
+// 候補1個の生成
+// base は前回実際に選択した referenceShape。
+// ============================================================
+
+// ============================================================
+// 構造化ランダム形状 R
+//
+// 大域輪郭：frequency / amplitude を広く生成
+// 局所輪郭：尖端性・角度性を「複数の滑らかな周期成分」で生成
+//
+// 32点それぞれに独立乱数を加えないため、
+// 不要な細かいギザギザは発生しにくい。
+// 一方、周期数・位相・複数成分の組み合わせが毎回異なるため、
+// 山の数、位置、幅、局所的な突出の構成は大きく変化する。
+// ============================================================
+
+function createStructuredRandomShape() {
+
+const cycles =
+floor(
+  random(
+    1,
+    11
+  )
+);
+
+const frequency =
+clamp01(
+  (
+    cycles -
+    1
+  ) /
+  9
+);
+
+// 振幅の探索方向は0〜1全域から生成する。
+// 候補値そのものは、mixShapeParameters() 内で
+// 現在の選好中心 P の周囲へ対称に配置される。
+const amplitude =
+random(
+  0,
+  1
+);
+
+
+// ------------------------------
+// 尖端性プロファイル
+// ------------------------------
+
+const pointednessStrength =
+random(
+  0.02,
+  0.44
+);
+
+const pointednessHarmonic1 =
+floor(
+  random(
+    1,
+    11
+  )
+);
+
+let pointednessHarmonic2 =
+floor(
+  random(
+    1,
+    11
+  )
+);
+
+if (
+pointednessHarmonic2 ===
+pointednessHarmonic1
+) {
+
+pointednessHarmonic2 =
+  (
+    pointednessHarmonic2 %
+    10
+  ) +
+  1;
+
+}
+
+const pointednessPhase1 =
+random(
+  0,
+  TWO_PI
+);
+
+const pointednessPhase2 =
+random(
+  0,
+  TWO_PI
+);
+
+const pointednessProfile =
+buildStructuredPointednessProfile(
+  pointednessStrength,
+  pointednessHarmonic1,
+  pointednessHarmonic2,
+  pointednessPhase1,
+  pointednessPhase2
+);
+
+
+// ------------------------------
+// 角度性プロファイル
+// ------------------------------
+
+const angularityBase =
+random(
+  0.05,
+  0.95
+);
+
+const angularityVariation =
+random(
+  0.00,
+  0.20
+);
+
+const angularityHarmonic1 =
+floor(
+  random(
+    1,
+    11
+  )
+);
+
+let angularityHarmonic2 =
+floor(
+  random(
+    1,
+    11
+  )
+);
+
+if (
+angularityHarmonic2 ===
+angularityHarmonic1
+) {
+
+angularityHarmonic2 =
+  (
+    angularityHarmonic2 %
+    10
+  ) +
+  1;
+
+}
+
+const angularityPhase1 =
+random(
+  0,
+  TWO_PI
+);
+
+const angularityPhase2 =
+random(
+  0,
+  TWO_PI
+);
+
+const angularityProfile =
+buildStructuredAngularityProfile(
+  angularityBase,
+  angularityVariation,
+  angularityHarmonic1,
+  angularityHarmonic2,
+  angularityPhase1,
+  angularityPhase2
+);
+
+
+return {
+
+// 伸長性は0〜1で保持し、0.5を中立とする。
+// 0.5より小さいと縦長、0.5より大きいと横長になる。
+// Earlyでは70%混合されるため、縦長〜中立〜横長まで広く探索する。
+elongation:
+  random(0, 1),
+
+frequency:
+  frequency,
+
+amplitude:
+  amplitude,
+
+pointednessProfile:
+  pointednessProfile,
+
+angularityProfile:
+  angularityProfile,
+
+anchorOffsetProfile:
+  buildStructuredAnchorOffsetProfile()
+
+};
+
+}
+
+
+// ============================================================
+// 尖端性：複数の滑らかな周期成分から局所構造を作る
+// ============================================================
+
+function buildStructuredPointednessProfile(
+strength,
+harmonic1,
+harmonic2,
+phase1,
+phase2
+) {
+
+const raw =
+new Array(
+  NUM_ANCHORS
+);
+
+let maxAbsValue = 0;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+const angle =
+  TWO_PI *
+  i /
+  NUM_ANCHORS;
+
+const value =
+  sin(
+    angle *
+    harmonic1 +
+    phase1
+  ) *
+  0.68
+  +
+  sin(
+    angle *
+    harmonic2 +
+    phase2
+  ) *
+  0.32;
+
+raw[i] =
+  value;
+
+maxAbsValue =
+  max(
+    maxAbsValue,
+    abs(
+      value
+    )
+  );
+
+}
+
+if (
+maxAbsValue <
+0.000001
+) {
+
+maxAbsValue = 1;
+
+}
+
+const result =
+new Array(
+  NUM_ANCHORS
+);
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+const normalized =
+  raw[i] /
+  maxAbsValue;
+
+result[i] =
+  clamp01(
+    0.5 +
+    normalized *
+    strength
+  );
+
+}
+
+return normalizePointednessProfile(
+  result
+);
+
+}
+
+
+// ============================================================
+// 角度性：全体的な丸さ／角張り＋局所的な角度差を作る
+// ============================================================
+
+function buildStructuredAngularityProfile(
+base,
+variation,
+harmonic1,
+harmonic2,
+phase1,
+phase2
+) {
+
+const raw =
+new Array(
+  NUM_ANCHORS
+);
+
+let maxAbsValue = 0;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+const angle =
+  TWO_PI *
+  i /
+  NUM_ANCHORS;
+
+const value =
+  cos(
+    angle *
+    harmonic1 +
+    phase1
+  ) *
+  0.70
+  +
+  cos(
+    angle *
+    harmonic2 +
+    phase2
+  ) *
+  0.30;
+
+raw[i] =
+  value;
+
+maxAbsValue =
+  max(
+    maxAbsValue,
+    abs(
+      value
+    )
+  );
+
+}
+
+if (
+maxAbsValue <
+0.000001
+) {
+
+maxAbsValue = 1;
+
+}
+
+const result =
+new Array(
+  NUM_ANCHORS
+);
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+const normalized =
+  raw[i] /
+  maxAbsValue;
+
+result[i] =
+  clamp01(
+    base +
+    normalized *
+    variation
+  );
+
+}
+
+return result;
+
+}
+
+// ============================================================
+// アンカー配置プロファイル
+//
+// 0.5 = 等間隔に相当する中立値。
+// 各値は「その頂点から次の頂点までの角度間隔」の重みに変換される。
+//
+// 尖端性や角度性の32値を滑らかな複数の波から生成し、
+// 候補間で似た周期構造が残りやすかった。
+// 現在は32点をそれぞれ0〜1から独立に生成し、
+// 頂点の密集・疎開の組み合わせをより自由に探索する。
+// 頂点順序と総角度2πは buildAnchorAngleSequence() 側で保証する。
+// ============================================================
+
+function buildStructuredAnchorOffsetProfile() {
+
+const result =
+new Array(NUM_ANCHORS);
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+result[i] =
+  random(0, 1);
+
+}
+
+return result;
+
+}
+
+// ============================================================
+// 前回選択形状 S と新しいランダム方向 R の組み合わせ
+//
+// 6特徴群・99パラメータを候補生成へ使用する。
+// ============================================================
+
+function mixShapeParameters(
+base,
+randomShape,
+mix
+) {
+
+const t =
+constrain(
+  mix,
+  0,
+  1
+);
+
+// Rを「到達先」ではなく「変化方向」として使う。
+// R=0.5なら変化なし、R=0なら -t/2、R=1なら +t/2。
+// これにより、前回選択値Sの周囲を両方向へ同じ幅で探索できる。
+function exploreAroundBase(
+  baseValue,
+  randomValue
+) {
+
+  return clamp01(
+    baseValue +
+    (
+      clamp01(randomValue) -
+      0.5
+    ) *
+    t
+  );
+
+}
+
+const pointednessProfile =
+new Array(NUM_ANCHORS);
+
+const angularityProfile =
+new Array(NUM_ANCHORS);
+
+const anchorOffsetProfile =
+new Array(NUM_ANCHORS);
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+pointednessProfile[i] =
+  exploreAroundBase(
+    base.pointednessProfile[i],
+    randomShape.pointednessProfile[i]
+  );
+
+angularityProfile[i] =
+  exploreAroundBase(
+    base.angularityProfile[i],
+    randomShape.angularityProfile[i]
+  );
+
+anchorOffsetProfile[i] =
+  exploreAroundBase(
+    base.anchorOffsetProfile[i],
+    randomShape.anchorOffsetProfile[i]
+  );
+
+}
+
+// 候補生成中のclampで平均がずれても、
+// 保存される尖端性プロファイルは必ず平均0.5へ戻す。
+const normalizedPointednessProfile =
+normalizePointednessProfile(
+  pointednessProfile
+);
+
+return {
+
+elongation:
+  exploreAroundBase(
+    base.elongation,
+    randomShape.elongation
+  ),
+
+frequency:
+  exploreAroundBase(
+    base.frequency,
+    randomShape.frequency
+  ),
+
+amplitude:
+  exploreAroundBase(
+    base.amplitude,
+    randomShape.amplitude
+  ),
+
+pointednessProfile:
+  normalizedPointednessProfile,
+
+angularityProfile:
+  angularityProfile,
+
+anchorOffsetProfile:
+  anchorOffsetProfile
+
+};
+
+}
+
+// ============================================================
+// 0〜1に制限
+// ============================================================
+
+function clamp01(
+value
+) {
+
+return constrain(
+value,
+PARAM_MIN,
+PARAM_MAX
+);
+
+}
+
+// ============================================================
+// 尖端性プロファイルの中心化
+//
+// 尖端性は「周囲に対してどれだけ突出／陥没するか」を表すため、
+// 32値の平均そのものには形状上の意味を持たせない。
+// そこで保存・比較する尖端性プロファイルも平均0.5へ揃える。
+//
+// 1. 元プロファイルの平均を引く
+// 2. 0.5を足して中心を0.5へ移す
+// 3. 0〜1を超える場合だけ、相対形状を保ったまま振幅を縮小する
+//
+// これにより、全32点へ同じ値を足しただけの「見た目に効かない自由度」を除く。
+// ============================================================
+
+function normalizePointednessProfile(
+profile
+) {
+
+if (
+!profile ||
+profile.length === 0
+) {
+
+return new Array(
+  NUM_ANCHORS
+).fill(0.5);
+
+}
+
+let meanValue = 0;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+meanValue +=
+  clamp01(
+    profile[i]
+  );
+
+}
+
+meanValue /=
+NUM_ANCHORS;
+
+const deviations =
+new Array(NUM_ANCHORS);
+
+let maxAbsDeviation = 0;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+const deviation =
+  clamp01(
+    profile[i]
+  ) -
+  meanValue;
+
+deviations[i] =
+  deviation;
+
+maxAbsDeviation =
+  max(
+    maxAbsDeviation,
+    abs(
+      deviation
+    )
+  );
+
+}
+
+const scale =
+maxAbsDeviation > 0.5
+? 0.5 / maxAbsDeviation
+: 1.0;
+
+const result =
+new Array(NUM_ANCHORS);
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+result[i] =
+  0.5 +
+  deviations[i] *
+  scale;
+
+}
+
+return result;
+
+}
+
+
+// ============================================================
+// パラメータコピー
+// ============================================================
+
+function cloneParameters(
+p
+) {
+
+if (
+!p
+) {
+return null;
+}
+
+return {
+
+elongation:
+  p.elongation !== undefined
+  ? p.elongation
+  : 0,
+
+frequency:
+  p.frequency,
+
+amplitude:
+  p.amplitude,
+
+pointednessProfile:
+  p.pointednessProfile.slice(),
+
+angularityProfile:
+  p.angularityProfile.slice(),
+
+anchorOffsetProfile:
+  p.anchorOffsetProfile
+  ? p.anchorOffsetProfile.slice()
+  : buildNeutralAnchorOffsetProfile()
+
+};
+
+}
+
+// 実際に描画された輪郭どうしを比較する距離。
+// Closed contour from the exact same cubic Bezier builder as p5 draw and guard.
+// Arc-length uniform boundary samples -> symmetric RMS point-to-polyline distance.
+// Units: distance divided by BASE_RADIUS (=62); 0 means visually identical.
+const CONTOUR_SUBDIVISIONS = 8;
+const CONTOUR_SAMPLE_COUNT = 128;
+const contourDistanceCache = new WeakMap();
+function uniformContourSamples(parameters) {
+  if (!parameters) return null;
+  if (contourDistanceCache.has(parameters)) return contourDistanceCache.get(parameters);
+  const polygon=modelBContourPoints(parameters,CONTOUR_SUBDIVISIONS);
+  if (!polygon || polygon.length<3) return null;
+  const cum=[0];
+  let perimeter=0;
+  for(let i=0;i<polygon.length;i++){
+    const a=polygon[i],b=polygon[(i+1)%polygon.length];
+    perimeter+=Math.hypot(b.x-a.x,b.y-a.y);
+    cum.push(perimeter);
+  }
+  if(!(perimeter>0.00001))return null;
+  const n=CONTOUR_SAMPLE_COUNT;
+  const sampled=[];
+  let edge=0;
+  for(let j=0;j<n;j++){
+    const at=perimeter*j/n;
+    while(edge<polygon.length-1 && cum[edge+1]<at)edge++;
+    const a=polygon[edge],b=polygon[(edge+1)%polygon.length];
+    const segLen=cum[edge+1]-cum[edge];
+    const t=segLen>0?(at-cum[edge])/segLen:0;
+    sampled.push({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t});
+  }
+  contourDistanceCache.set(parameters,sampled);
+  return sampled;
+}
+function directedContourDistance(from,to) {
+  const n=from.length;
+  let sum=0;
+  for(let i=0;i<n;i++){
+    const p=from[i];
+    let best=Infinity;
+    for(let j=0;j<n;j++){
+      const a=to[j],b=to[(j+1)%n];
+      const dx=b.x-a.x,dy=b.y-a.y;
+      const denom=dx*dx+dy*dy;
+      let t=denom>1e-12?((p.x-a.x)*dx+(p.y-a.y)*dy)/denom:0;
+      if(t<0)t=0;else if(t>1)t=1;
+      const x=p.x-a.x-t*dx,y=p.y-a.y-t*dy;
+      const distSq=x*x+y*y;
+      if(distSq<best)best=distSq;
+    }
+    sum+=best;
+  }
+  return sum/n;
+}
+function visualShapeDistance(a,b) {
+  if (!a||!b)return Infinity;
+  if(a===b)return 0;
+  const x=uniformContourSamples(a),y=uniformContourSamples(b);
+  if(!x||!y)return Infinity;
+  return Math.sqrt((directedContourDistance(x,y)+directedContourDistance(y,x))/2)/BASE_RADIUS;
+}
+function calculateRecentVisualMovementStats(history) {
+  const windowSize=SELECTION_MOVEMENT_WINDOW;
+  if(!history||history.length<windowSize+1)return {ready:false,movements:[]};
+  const recent=history.slice(-(windowSize+1));
+  const movements=[];
+  for(let i=1;i<recent.length;i++)movements.push(visualShapeDistance(recent[i-1],recent[i]));
+  return {ready:movements.every(Number.isFinite),movements};
+}
+
+
+// 保存用の99パラメータ距離。段階移行・収束には使用しない。
+
+function calculateRecentMovementStats(
+history
+) {
+
+const windowSize =
+SELECTION_MOVEMENT_WINDOW;
+
+if (
+!history ||
+history.length <
+windowSize + 1
+) {
+
+return {
+  ready: false,
+  movements: []
+};
+
+}
+
+const recent =
+history.slice(
+  -(windowSize + 1)
+);
+
+const movements = [];
+
+for (
+let i = 1;
+i < recent.length;
+i++
+) {
+
+movements.push(
+  parameterDistance(
+    recent[i - 1],
+    recent[i]
+  )
+);
+
+}
+
+return {
+  ready: true,
+  movements: movements
+};
+
+}
+
+
+// 段階移行：直近2回の輪郭距離がともに指定閾値以下なら安定。
+
+function movementStatsMeetCriterion(
+stats,
+threshold
+) {
+
+if (
+!stats ||
+!stats.ready ||
+!stats.movements ||
+stats.movements.length <
+CONSECUTIVE_STABLE_REQUIRED
+) {
+
+return false;
+
+}
+
+for (
+let offset = 1;
+offset <= CONSECUTIVE_STABLE_REQUIRED;
+offset++
+) {
+
+const movement =
+stats.movements[
+  stats.movements.length - offset
+];
+
+if (
+movement > threshold
+) {
+
+  return false;
+
+}
+
+}
+
+return true;
+
+}
+
+
+// ============================================================
+// 特徴群距離（99パラメータは保持し、3つの32点プロファイルはRMSで群内集約）
+// ============================================================
+
+function parameterDistance(
+a,
+b
+) {
+
+if (
+!a ||
+!b
+) {
+return Infinity;
+}
+
+const dElongation =
+abs(
+  a.elongation -
+  b.elongation
+);
+
+const dFrequency =
+abs(
+  a.frequency -
+  b.frequency
+);
+
+const dAmplitude =
+abs(
+  a.amplitude -
+  b.amplitude
+);
+
+const dPointedness =
+profileDistance(
+  a.pointednessProfile,
+  b.pointednessProfile
+);
+
+const dAngularity =
+profileDistance(
+  a.angularityProfile,
+  b.angularityProfile
+);
+
+const dAnchorOffset =
+profileDistance(
+  a.anchorOffsetProfile,
+  b.anchorOffsetProfile
+);
+
+return sqrt(
+(
+  sq(dElongation) +
+  sq(dFrequency) +
+  sq(dAmplitude) +
+  sq(dPointedness) +
+  sq(dAngularity) +
+  sq(dAnchorOffset)
+)
+/
+AXIS_COUNT
+);
+
+}
+
+// ============================================================
+// プロファイル距離
+// ============================================================
+
+function profileDistance(
+profileA,
+profileB
+) {
+
+let sum = 0;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+sum += sq(
+  profileA[i] -
+  profileB[i]
+);
+
+}
+
+return sqrt(
+sum /
+NUM_ANCHORS
+);
+
+}
+
+// ============================================================
+// カード描画
+// ============================================================
+
+function drawShapeCard(
+shape,
+index
+) {
+
+if (
+!shape ||
+!shape.parameters
+) {
+
+return;
+
+}
+
+const position =
+getCardPosition(
+index
+);
+
+const cardX =
+position.x;
+
+const cardY =
+position.y;
+
+if (
+selectedIndex === index
+) {
+
+fill(235);
+
+stroke(30);
+
+strokeWeight(3);
+
+}
+
+else {
+
+fill(255);
+
+stroke(220);
+
+strokeWeight(1);
+
+}
+
+rect(
+cardX,
+cardY,
+CARD_WIDTH,
+CARD_HEIGHT,
+8
+);
+
+noStroke();
+
+fill(40);
+
+textSize(15);
+
+text(
+index + 1,
+cardX + 15,
+cardY + 25
+);
+
+
+if (
+selectedIndex === index
+) {
+
+fill(60);
+
+textSize(12);
+
+text(
+  "SELECTED",
+  cardX + 190,
+  cardY + 45
+);
+
+}
+
+push();
+
+translate(
+
+cardX +
+CARD_WIDTH / 2,
+
+cardY +
+CARD_HEIGHT / 2 +
+5
+
+);
+
+scale(sharedCardScale);
+
+drawGeneratedShape(
+shape.parameters
+);
+
+pop();
+
+}
+
+// ============================================================
+// マウス
+// ============================================================
+
+function mousePressed() {
+
+if (
+screenMode === "language"
+) {
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      LANGUAGE_JA_BUTTON
+    )
+  ) {
+
+    experimentLanguage = "ja";
+    languageValidationMessage = "";
+    redraw();
+    return;
+
+  }
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      LANGUAGE_EN_BUTTON
+    )
+  ) {
+
+    experimentLanguage = "en";
+    languageValidationMessage = "";
+    redraw();
+    return;
+
+  }
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      LANGUAGE_CONTINUE_BUTTON
+    )
+  ) {
+
+    proceedFromLanguageScreen();
+    return;
+
+  }
+
+  return;
+
+}
+
+
+if (
+screenMode === "profile"
+) {
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      PROFILE_BACK_BUTTON
+    )
+  ) {
+
+    screenMode = "language";
+    profileValidationMessage = "";
+    redraw();
+    return;
+
+  }
+
+  const ageValue =
+    getProfileChoiceAtMouse(
+      PROFILE_AGE_Y,
+      getAgeOptions()
+    );
+
+  if (
+    ageValue !== null
+  ) {
+
+    participantAgeGroup =
+      ageValue;
+
+    profileValidationMessage = "";
+
+    redraw();
+    return;
+
+  }
+
+  const genderValue =
+    getProfileChoiceAtMouse(
+      PROFILE_GENDER_Y,
+      getGenderOptions()
+    );
+
+  if (
+    genderValue !== null
+  ) {
+
+    gender =
+      genderValue;
+
+    profileValidationMessage = "";
+
+    redraw();
+    return;
+
+  }
+
+  const designValue =
+    getProfileChoiceAtMouse(
+      PROFILE_DESIGN_Y,
+      getDesignExperienceOptions()
+    );
+
+  if (
+    designValue !== null
+  ) {
+
+    designExperience =
+      designValue;
+
+    profileValidationMessage = "";
+
+    redraw();
+    return;
+
+  }
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      PROFILE_CONTINUE_BUTTON
+    )
+  ) {
+
+    if (
+      !isParticipantProfileComplete()
+    ) {
+
+      profileValidationMessage =
+        ui(
+          "すべての項目に回答してください。",
+          "Please answer all items."
+        );
+
+      redraw();
+      return;
+
+    }
+
+    beginParticipantSession();
+    return;
+
+  }
+
+  return;
+
+}
+
+if (screenMode === "intro") {
+
+  if (
+    canReturnToProfileFromIntro() &&
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      INTRO_BACK_TO_PROFILE_BUTTON
+    )
+  ) {
+    screenMode = "profile";
+    isTransitioning = false;
+    profileValidationMessage = "";
+    redraw();
+    return;
+  }
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      START_BUTTON
+    )
+  ) {
+    startExperiment();
+    return;
+  }
+
+  return;
+}
+
+if (screenMode === "decision") {
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      DECISION_ACCEPT_BUTTON
+    )
+  ) {
+    acceptFinalDecision();
+    return;
+  }
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      DECISION_CONTINUE_BUTTON
+    )
+  ) {
+    continueAfterDecision();
+    return;
+  }
+
+  return;
+}
+
+if (screenMode === "rating") {
+  const q1 = getRatingButtonAtMouse(RATING_WORD_Y);
+  if(q1 !== null){wordLikenessRating=q1;redraw();return;}
+  const q2 = getRatingButtonAtMouse(RATING_CONTROL_Y);
+  if(q2 !== null){explorationControlRating=q2;redraw();return;}
+  const q3 = getRatingButtonAtMouse(RATING_EASE_Y);
+  if(q3 !== null){candidateChoiceEaseRating=q3;redraw();return;}
+  const q4 = getStrategyOptionAtMouse();
+  if(q4 !== null){selectionStrategy=q4;redraw();return;}
+  if(wordLikenessRating !== null && explorationControlRating !== null &&
+     candidateChoiceEaseRating !== null && selectionStrategy !== null &&
+     isInsideButton(uiPointerX(),uiPointerY(),RATING_CONTINUE_BUTTON)){
+    finishCurrentTask();
+  }
+  return;
+}
+
+if (screenMode === "break") {
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      BREAK_CONTINUE_BUTTON
+    )
+  ) {
+    startNextTask();
+  }
+
+  return;
+}
+
+if (
+screenMode === "post"
+) {
+
+  const knowledgeValue =
+    getPostKnowledgeAtMouse();
+
+  if (
+    knowledgeValue !== null
+  ) {
+
+    priorKnowledge =
+      knowledgeValue;
+
+    redraw();
+    return;
+
+  }
+
+  if (
+    priorKnowledge !== null &&
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      POST_FINISH_BUTTON
+    )
+  ) {
+
+    finalizeExperimentAndSave();
+    return;
+
+  }
+
+  return;
+
+}
+
+
+if (
+screenMode === "complete"
+) {
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      REDOWNLOAD_BUTTON
+    )
+  ) {
+
+    saveExperimentZip();
+    redraw();
+    return;
+
+  }
+
+  return;
+
+}
+
+if (isTransitioning) {
+return;
+}
+
+if (
+undoStack.length > 0 &&
+isInsideButton(
+  uiPointerX(),
+  uiPointerY(),
+  UNDO_BUTTON
+)
+) {
+undoLastSelection();
+return;
+}
+
+if (
+canSelfFinish() &&
+isInsideButton(
+  uiPointerX(),
+  uiPointerY(),
+  SELF_FINISH_BUTTON
+)
+) {
+openFinalDecision("manual");
+return;
+}
+
+for (let i = 0; i < SHAPE_COUNT; i++) {
+
+  const position = getCardPosition(i);
+
+  if (
+    uiPointerX() >= position.x &&
+    uiPointerX() <= position.x + CARD_WIDTH &&
+    uiPointerY() >= position.y &&
+    uiPointerY() <= position.y + CARD_HEIGHT
+  ) {
+    selectShape(i);
+    return;
+  }
+}
+
+}
+
+// ============================================================
+// ボタン判定
+// ============================================================
+
+function isInsideButton(
+px,
+py,
+button
+) {
+
+return (
+
+px >= button.x &&
+px <=
+  button.x +
+  button.w &&
+py >= button.y &&
+py <=
+  button.y +
+  button.h
+
+);
+
+}
+
+// ============================================================
+// UNDO
+// ============================================================
+
+function deepCopyUndoData(
+value
+) {
+
+if (
+value === null ||
+value === undefined
+) {
+return value;
+}
+
+return JSON.parse(
+  JSON.stringify(
+    value
+  )
+);
+
+}
+
+
+function saveUndoSnapshot() {
+
+undoStack.push(
+  deepCopyUndoData({
+    shapes: shapes,
+    referenceShape: referenceShape,
+    selectionHistory: selectionHistory,
+    cardPositions: cardPositions,
+    selectedIndex: selectedIndex,
+    roundNumber: roundNumber,
+    currentStage: currentStage,
+    middleStartRound: middleStartRound,
+    lateStartRound: lateStartRound,
+    earlyTransitionRound:
+      earlyTransitionRound,
+    earlyTransitionReason:
+      earlyTransitionReason,
+    earlyTransitionMovements:
+      earlyTransitionMovements,
+    earlyTransitionVisualMovements: earlyTransitionVisualMovements,
+    middleTransitionRound:
+      middleTransitionRound,
+    middleTransitionReason:
+      middleTransitionReason,
+    middleTransitionMovements:
+      middleTransitionMovements,
+    middleTransitionVisualMovements: middleTransitionVisualMovements,
+    middleSelectionHistory:
+      middleSelectionHistory,
+    lateSelectionHistory:
+      lateSelectionHistory,
+    preferenceConverged:
+      preferenceConverged,
+    finalShape: finalShape,
+    terminationType:
+      terminationType,
+    terminationRound:
+      terminationRound,
+    convergenceContinueCount:
+      convergenceContinueCount,
+    recoveryRoundsRemaining, roundRecoveryActive, roundStartedAtMs,
+    lastAutoReviewSelectionCount: lastAutoReviewSelectionCount,
+    lateCheckinShown: lateCheckinShown,
+    autoReviewTrigger: autoReviewTrigger,
+    acceptedAutoReviewTrigger: acceptedAutoReviewTrigger,
+    autoReviewEvents: autoReviewEvents,
+    decisionReason:
+      decisionReason,
+    decisionShape:
+      decisionShape,
+    screenMode: screenMode,
+    generatedCandidatesForRound:
+      generatedCandidatesForRound,
+    currentRoundRecords:
+      currentRoundRecords,
+    currentCandidateRecords:
+      currentCandidateRecords
+  })
+);
+
+}
+
+
+function undoLastSelection() {
+
+if (
+undoStack.length === 0 ||
+isTransitioning
+) {
+return;
+}
+
+const snapshot =
+undoStack.pop();
+
+shapes =
+  snapshot.shapes || [];
+
+referenceShape =
+  snapshot.referenceShape;
+
+selectionHistory =
+  snapshot.selectionHistory || [];
+
+cardPositions =
+  snapshot.cardPositions ||
+  createCardPositions();
+
+selectedIndex =
+  snapshot.selectedIndex;
+
+roundNumber =
+  snapshot.roundNumber;
+
+currentStage =
+  snapshot.currentStage;
+
+middleStartRound =
+  snapshot.middleStartRound;
+
+lateStartRound =
+  snapshot.lateStartRound;
+
+earlyTransitionRound =
+  snapshot.earlyTransitionRound !== undefined
+  ? snapshot.earlyTransitionRound
+  : null;
+
+earlyTransitionReason =
+  snapshot.earlyTransitionReason || null;
+
+earlyTransitionMovements =
+  snapshot.earlyTransitionMovements || [];
+earlyTransitionVisualMovements = snapshot.earlyTransitionVisualMovements || [];
+
+middleTransitionRound =
+  snapshot.middleTransitionRound !== undefined
+  ? snapshot.middleTransitionRound
+  : null;
+
+middleTransitionReason =
+  snapshot.middleTransitionReason || null;
+
+middleTransitionMovements =
+  snapshot.middleTransitionMovements || [];
+middleTransitionVisualMovements = snapshot.middleTransitionVisualMovements || [];
+
+middleSelectionHistory =
+  snapshot.middleSelectionHistory || [];
+
+lateSelectionHistory =
+  snapshot.lateSelectionHistory || [];
+
+preferenceConverged =
+  snapshot.preferenceConverged;
+
+finalShape =
+  snapshot.finalShape;
+
+terminationType =
+  snapshot.terminationType || null;
+
+terminationRound =
+  snapshot.terminationRound !== undefined
+  ? snapshot.terminationRound
+  : null;
+
+convergenceContinueCount =
+  snapshot.convergenceContinueCount || 0;
+recoveryRoundsRemaining = snapshot.recoveryRoundsRemaining || 0;
+roundRecoveryActive = snapshot.roundRecoveryActive || 0;
+roundStartedAtMs = Date.now(); // 戻った先のROUNDの滞在時間は再計測
+lastAutoReviewSelectionCount = snapshot.lastAutoReviewSelectionCount ?? null;
+lateCheckinShown = !!snapshot.lateCheckinShown;
+autoReviewTrigger = snapshot.autoReviewTrigger ?? null;
+acceptedAutoReviewTrigger = snapshot.acceptedAutoReviewTrigger ?? null;
+autoReviewEvents = snapshot.autoReviewEvents || [];
+
+decisionReason =
+  snapshot.decisionReason || null;
+
+decisionShape =
+  snapshot.decisionShape || null;
+
+screenMode =
+  snapshot.screenMode || "selection";
+
+generatedCandidatesForRound =
+  snapshot.generatedCandidatesForRound || [];
+
+currentRoundRecords =
+  snapshot.currentRoundRecords || [];
+
+currentCandidateRecords =
+  snapshot.currentCandidateRecords || [];
+
+isTransitioning = false;
+
+redraw();
+
+}
+
+
+// ============================================================
+// 自動収束：Lateの移動が小さくなったら現在の形を最終結果に記録。
+// 収束確認は探索の終了を本人が判断するためのもので、理想形への到達を証明しない。
+// ============================================================
+function showAutomaticConvergenceReview() {
+  if (!referenceShape || !preferenceConverged || screenMode !== "selection") return;
+  lastAutoReviewSelectionCount = selectionHistory.length;
+  autoReviewEvents.push({
+    selectionCount: selectionHistory.length,
+    stage: currentStage,
+    trigger: autoReviewTrigger,
+    threshold: autoReviewTrigger === "late_stable_visual_v21"
+      ? AUTO_CONVERGENCE_VISUAL_THRESHOLD : null,
+    response: "pending"
+  });
+  openFinalDecision("auto_review");
+}
+
+// ============================================================
+// 自主終了と自動安定判定に共通の最終形状確認画面
+// ============================================================
+
+function canSelfFinish() {
+
+return (
+  referenceShape !== null &&
+  selectionHistory.length >=
+  MIN_SELF_FINISH_SELECTIONS &&
+  screenMode === "selection" &&
+  !isTransitioning
+);
+
+}
+
+
+function drawSelfFinishButton() {
+
+if (
+!canSelfFinish()
+) {
+
+return;
+
+}
+
+noStroke();
+
+fill(45);
+
+rect(
+  SELF_FINISH_BUTTON.x,
+  SELF_FINISH_BUTTON.y,
+  SELF_FINISH_BUTTON.w,
+  SELF_FINISH_BUTTON.h,
+  7
+);
+
+fill(255);
+
+textSize(13);
+
+textAlign(
+  CENTER,
+  CENTER
+);
+
+text(
+  ui("この形で終了する", "Finish with this shape"),
+  SELF_FINISH_BUTTON.x +
+  SELF_FINISH_BUTTON.w / 2,
+  SELF_FINISH_BUTTON.y +
+  SELF_FINISH_BUTTON.h / 2
+);
+
+textAlign(
+  LEFT,
+  BASELINE
+);
+
+}
+
+
+function openFinalDecision(
+reason
+) {
+
+if (
+!referenceShape
+) {
+
+return;
+
+}
+
+decisionReason = reason;
+
+decisionShape =
+cloneParameters(
+  referenceShape
+);
+
+screenMode =
+"decision";
+
+isTransitioning =
+false;
+
+redraw();
+
+}
+
+
+function clearFinalDecision() {
+
+decisionReason = null;
+decisionShape = null;
+}
+
+
+// 拡大表示による尖った形のはみ出しを防ぐ。縦横同一倍率で縮小する。
+function fitScaleForShapeBox(p, boxWidth, boxHeight, preferredScale) {
+  if (!p) return 1;
+  const xy = modelBContourPoints(p, 8);
+  if (!xy || !xy.length) return Math.min(1, preferredScale);
+  let extremeX = 1, extremeY = 1;
+  for (const pt of xy) {
+    extremeX = Math.max(extremeX, Math.abs(pt.x));
+    extremeY = Math.max(extremeY, Math.abs(pt.y));
+  }
+  return Math.max(0.01, Math.min(preferredScale,
+    (boxWidth - 32) / (2 * extremeX),
+    (boxHeight - 32) / (2 * extremeY)));
+}
+
+function drawDecisionScreen() {
+
+background(245);
+
+noStroke();
+
+fill(30);
+
+textAlign(
+  CENTER,
+  BASELINE
+);
+
+textSize(28);
+text(
+  decisionReason === "auto_review"
+    ? ui("現在の形をご確認ください", "Please review your current shape")
+    : ui("現在の形を最終結果にしますか？", "Use the current shape as your final result?"),
+  LEGACY_W / 2,
+  95
+);
+fill(95);
+textSize(15);
+text(
+  decisionReason === "auto_review"
+    ? ui("この形で探索を終了しますか？", "Would you like to finish searching with this shape?")
+    : ui("決定すると、次に形の評価画面へ進みます。", "Confirm to proceed to the shape rating screen."),
+  LEGACY_W / 2,
+  128
+);
+
+fill(255);
+
+stroke(220);
+
+strokeWeight(1);
+
+rect(
+  LEGACY_W / 2 - 220,
+  175,
+  440,
+  440,
+  14
+);
+
+push();
+
+translate(
+  LEGACY_W / 2,
+  395
+);
+
+scale(fitScaleForShapeBox(decisionShape, 440, 440, 1.9));
+
+if (
+decisionShape
+) {
+
+drawGeneratedShape(
+  decisionShape
+);
+
+}
+
+pop();
+
+noStroke();
+
+fill(95);
+
+textSize(13);
+
+text(
+  ui("ここまでの選択回数：", "Selections so far: ") +
+  selectionHistory.length +
+  ui(" 回", " selections"),
+  LEGACY_W / 2,
+  660
+);
+
+fill(45);
+
+rect(
+  DECISION_ACCEPT_BUTTON.x,
+  DECISION_ACCEPT_BUTTON.y,
+  DECISION_ACCEPT_BUTTON.w,
+  DECISION_ACCEPT_BUTTON.h,
+  9
+);
+
+fill(255);
+
+textSize(15);
+
+text(
+  ui("現在の形で終了", "Finish with this shape"),
+  DECISION_ACCEPT_BUTTON.x +
+  DECISION_ACCEPT_BUTTON.w / 2,
+  DECISION_ACCEPT_BUTTON.y +
+  DECISION_ACCEPT_BUTTON.h / 2 + 5
+);
+
+fill(230);
+
+rect(
+  DECISION_CONTINUE_BUTTON.x,
+  DECISION_CONTINUE_BUTTON.y,
+  DECISION_CONTINUE_BUTTON.w,
+  DECISION_CONTINUE_BUTTON.h,
+  9
+);
+
+fill(45);
+
+text(
+  ui("探索を続ける", "Continue searching"),
+  DECISION_CONTINUE_BUTTON.x +
+  DECISION_CONTINUE_BUTTON.w / 2,
+  DECISION_CONTINUE_BUTTON.y +
+  DECISION_CONTINUE_BUTTON.h / 2 + 5
+);
+
+textAlign(
+  LEFT,
+  BASELINE
+);
+
+}
+
+
+function acceptFinalDecision() {
+
+if (
+!decisionShape
+) {
+
+return;
+
+}
+
+finalShape =
+cloneParameters(
+  decisionShape
+);
+
+terminationType = decisionReason === "auto_review" ? "auto_convergence_confirmed" : "self_stop";
+acceptedAutoReviewTrigger = decisionReason === "auto_review" ? autoReviewTrigger : null;
+if (decisionReason === "auto_review" && autoReviewEvents.length > 0) {
+  autoReviewEvents[autoReviewEvents.length - 1].response = "finish";
+}
+
+terminationRound =
+selectionHistory.length;
+
+taskEndedAtMs = Date.now();
+wordLikenessRating = null;
+explorationControlRating = null;
+candidateChoiceEaseRating = null;
+selectionStrategy = null;
+
+screenMode =
+"rating";
+
+isTransitioning =
+false;
+
+clearFinalDecision();
+
+redraw();
+
+}
+
+
+function continueAfterDecision() {
+  const fromAutomaticReview = decisionReason === "auto_review";
+  if (fromAutomaticReview) {
+    convergenceContinueCount++;
+    recoveryRoundsRemaining = RECOVERY_ROUNDS;
+    if (autoReviewEvents.length > 0) autoReviewEvents[autoReviewEvents.length - 1].response = "continue";
+    preferenceConverged = false;
+    autoReviewTrigger = null;
+  }
+  clearFinalDecision();
+  screenMode = "selection";
+  isTransitioning = false;
+  // 自動判定は選択を記録した直後に表示されるため、続行時は必ず次ROUNDを生成。
+  // 自主終了のキャンセルでは未確定のROUNDをそのまま表示する。
+  if (fromAutomaticReview) {
+    roundNumber++;
+    generateNextRound();
+  }
+  redraw();
+}
+
+
+// ============================================================
+// 課題終了後の評価
+// ============================================================
+
+function drawRatingButtonRow(y, selectedValue) {
+
+for (let value = 1; value <= 7; value++) {
+
+  const x =
+    RATING_START_X +
+    (value - 1) *
+    (RATING_BUTTON_SIZE + RATING_BUTTON_GAP);
+
+  const selected = selectedValue === value;
+
+  fill(selected ? 45 : 238);
+  noStroke();
+  rect(
+    x,
+    y,
+    RATING_BUTTON_SIZE,
+    RATING_BUTTON_SIZE,
+    8
+  );
+
+  fill(selected ? 255 : 45);
+  textAlign(CENTER, CENTER);
+  textSize(16);
+  text(
+    String(value),
+    x + RATING_BUTTON_SIZE / 2,
+    y + RATING_BUTTON_SIZE / 2
+  );
+}
+
+textAlign(LEFT, BASELINE);
+
+}
+
+function getRatingButtonAtMouse(y) {
+
+for (let value = 1; value <= 7; value++) {
+
+  const x =
+    RATING_START_X +
+    (value - 1) *
+    (RATING_BUTTON_SIZE + RATING_BUTTON_GAP);
+
+  if (
+    uiPointerX() >= x &&
+    uiPointerX() <= x + RATING_BUTTON_SIZE &&
+    uiPointerY() >= y &&
+    uiPointerY() <= y + RATING_BUTTON_SIZE
+  ) {
+    return value;
+  }
+}
+
+return null;
+
+}
+
+function drawRatingScreen() {
+  background(245);
+  noStroke();
+  fill(30);
+  textAlign(CENTER, BASELINE);
+  textSize(26);
+  text(ui("「"+getTargetWordLabel()+"」の探索が終了しました",
+          "The "+getTargetWordLabel()+" search is complete"),LEGACY_W/2,55);
+  // 最終形状を表示してから評価する。輪郭描画は従来の関数を再利用。
+  fill(255);
+  stroke(215);
+  strokeWeight(1);
+  rect(488,83,224,224,12);
+  push();
+  translate(LEGACY_W/2,195);
+  if(finalShape){
+    scale(fitScaleForShapeBox(finalShape,216,216,1.35));
+    drawGeneratedShape(finalShape);
+  }
+  pop();
+  noStroke();
+
+  function drawQuestion(yTitle, yEnds, yButtons, question, leftLabel, rightLabel, selected){
+    fill(45);textAlign(CENTER,BASELINE);textSize(16);
+    text(question,LEGACY_W/2,yTitle);
+    fill(100);textSize(12);
+    textAlign(LEFT,BASELINE);text(leftLabel,RATING_START_X,yEnds);
+    textAlign(RIGHT,BASELINE);
+    text(rightLabel,RATING_START_X+7*RATING_BUTTON_SIZE+6*RATING_BUTTON_GAP,yEnds);
+    drawRatingButtonRow(yButtons,selected);
+  }
+  drawQuestion(345,376,RATING_WORD_Y,
+    ui("Q1. この図形は「"+getTargetWordLabel()+"」という音の響きにどの程度合いますか？",
+       "Q1. How well does this shape match the sound of "+getTargetWordLabel()+"?"),
+    ui("まったく合わない","Not at all"),ui("非常によく合う","Very well"),wordLikenessRating);
+  drawQuestion(466,497,RATING_CONTROL_Y,
+    ui("Q2. 自分の感覚に沿って形を変えていけたと感じますか？",
+       "Q2. Could you develop the shape in a way that felt right to you?"),
+    ui("まったくそう感じない","Not at all"),ui("非常にそう感じる","Very much"),explorationControlRating);
+  drawQuestion(587,618,RATING_EASE_Y,
+    ui("Q3. 9つの図形は、違いを見分けて選択しやすいものでしたか？",
+       "Q3. Was it easy to distinguish and choose among the nine shapes?"),
+    ui("非常に選びにくい","Very difficult"),ui("非常に選びやすい","Very easy"),candidateChoiceEaseRating);
+
+  fill(45);textAlign(CENTER,BASELINE);textSize(16);
+  text(ui("Q4. 今回、どのように図形を選んでいましたか？（最も近いものを1つ）",
+          "Q4. How did you choose the shapes? (Select the closest one)"),LEGACY_W/2,717);
+  for(let i=0;i<STRATEGY_OPTION_IDS.length;i++){
+    const r=getStrategyOptionRect(i);
+    const selected=selectionStrategy===STRATEGY_OPTION_IDS[i];
+    fill(selected?230:255);stroke(selected?45:205);strokeWeight(selected?2:1);
+    rect(r.x,r.y,r.w,r.h,7);
+    fill(255);stroke(selected?45:150);strokeWeight(1.4);
+    ellipse(r.x+22,r.y+r.h/2,18,18);
+    if(selected){noStroke();fill(45);ellipse(r.x+22,r.y+r.h/2,9,9);}
+    noStroke();fill(45);textAlign(LEFT,CENTER);textSize(15);
+    text(ui(...STRATEGY_LABELS[i]),r.x+46,r.y+r.h/2);
+  }
+  const ready=wordLikenessRating !== null && explorationControlRating !== null &&
+              candidateChoiceEaseRating !== null && selectionStrategy !== null;
+  noStroke();fill(ready?45:205);
+  rect(RATING_CONTINUE_BUTTON.x,RATING_CONTINUE_BUTTON.y,
+       RATING_CONTINUE_BUTTON.w,RATING_CONTINUE_BUTTON.h,10);
+  fill(ready?255:135);textAlign(CENTER,CENTER);textSize(17);
+  text(ui("回答して次へ","Submit and continue"),
+       RATING_CONTINUE_BUTTON.x+RATING_CONTINUE_BUTTON.w/2,
+       RATING_CONTINUE_BUTTON.y+RATING_CONTINUE_BUTTON.h/2);
+  textAlign(LEFT,BASELINE);
+}
+
+function buildCurrentTaskResult() {
+
+const finalMovementStats =
+calculateRecentMovementStats(
+  selectionHistory
+);
+
+const finalMovements =
+finalMovementStats.movements || [];
+const finalVisualMovements = calculateRecentVisualMovementStats(selectionHistory).movements || [];
+
+return {
+  participantId: participantId,
+  order: selectedTaskOrder,
+  targetWord: currentTarget,
+  taskPosition: currentTaskIndex + 1,
+  terminationType: terminationType,
+  terminationRound: terminationRound,
+  convergenceContinueCount: convergenceContinueCount,
+  autoReviewCount: autoReviewEvents.length,
+  acceptedAutoReviewTrigger: acceptedAutoReviewTrigger,
+  lateCheckinShown: lateCheckinShown,
+  autoReviewEvents: deepCopyUndoData(autoReviewEvents),
+  selectionCount: selectionHistory.length,
+  earlyTransitionRound: earlyTransitionRound,
+  earlyTransitionReason: earlyTransitionReason,
+  earlyTransitionMovements: earlyTransitionMovements.slice(),
+  earlyTransitionVisualMovements: earlyTransitionVisualMovements.slice(),
+  middleTransitionRound: middleTransitionRound,
+  middleTransitionReason: middleTransitionReason,
+  middleTransitionMovements: middleTransitionMovements.slice(),
+  middleTransitionVisualMovements: middleTransitionVisualMovements.slice(),
+  finalMovements: finalMovements.slice(),
+  finalVisualMovements: finalVisualMovements.slice(),
+  wordLikenessRating: wordLikenessRating,
+  explorationControlRating: explorationControlRating,
+  candidateChoiceEaseRating: candidateChoiceEaseRating,
+  selectionStrategy: selectionStrategy,
+  durationSeconds:
+    taskStartedAtMs !== null &&
+    taskEndedAtMs !== null
+    ? (taskEndedAtMs - taskStartedAtMs) / 1000
+    : null,
+  finalShape:
+    finalShape
+    ? cloneParameters(finalShape)
+    : null
+};
+
+}
+
+function finishCurrentTask() {
+
+if (
+wordLikenessRating === null ||
+explorationControlRating === null ||
+candidateChoiceEaseRating === null ||
+selectionStrategy === null ||
+!finalShape
+) {
+return;
+}
+
+taskResults.push(
+  buildCurrentTaskResult()
+);
+
+for (let i = 0; i < currentRoundRecords.length; i++) {
+  allRoundRecords.push(
+    deepCopyUndoData(
+      currentRoundRecords[i]
+    )
+  );
+}
+for (let i = 0; i < currentCandidateRecords.length; i++) {
+  allCandidateRecords.push(
+    deepCopyUndoData(currentCandidateRecords[i])
+  );
+}
+
+if (currentTaskIndex === 0) {
+  screenMode = "break";
+}
+else {
+  screenMode = "post";
+}
+
+redraw();
+
+}
+
+
+// ============================================================
+// 課題間の案内：休憩の指定は行わず、次の課題へ移るだけ
+// ============================================================
+
+function drawBreakScreen() {
+  background(245);
+  noStroke();
+  textAlign(CENTER, BASELINE);
+  fill(30);
+  textSize(30);
+  text(ui("1つ目の課題は終了です", "The first task is complete"), LEGACY_W / 2, 320);
+  fill(85);
+  textSize(19);
+  text(ui("次の課題に進みます。", "You will now proceed to the next task."), LEGACY_W / 2, 405);
+  fill(45);
+  rect(BREAK_CONTINUE_BUTTON.x, BREAK_CONTINUE_BUTTON.y,
+       BREAK_CONTINUE_BUTTON.w, BREAK_CONTINUE_BUTTON.h, 10);
+  fill(255);
+  textAlign(CENTER, CENTER);
+  textSize(17);
+  text(ui("次の課題へ", "Next task"),
+    BREAK_CONTINUE_BUTTON.x + BREAK_CONTINUE_BUTTON.w / 2,
+    BREAK_CONTINUE_BUTTON.y + BREAK_CONTINUE_BUTTON.h / 2);
+  textAlign(LEFT, BASELINE);
+}
+
+function startNextTask() {
+
+currentTaskIndex = 1;
+currentTarget = taskOrder[1];
+
+screenMode = "intro";
+isTransitioning = false;
+
+redraw();
+
+}
+
+
+// ============================================================
+// 事後質問
+// ============================================================
+
+function getPostOptionRect(
+index
+) {
+
+return {
+  x:
+    POST_OPTION_START_X +
+    index *
+    (
+      POST_OPTION_W +
+      POST_OPTION_GAP
+    ),
+  y: POST_KNOWLEDGE_Y,
+  w: POST_OPTION_W,
+  h: POST_OPTION_H
+};
+
+}
+
+
+function getPostKnowledgeAtMouse() {
+
+const options =
+getPriorKnowledgeOptions();
+
+for (
+let i = 0;
+i < options.length;
+i++
+) {
+
+  const r =
+    getPostOptionRect(i);
+
+  if (
+    isInsideButton(
+      uiPointerX(),
+      uiPointerY(),
+      r
+    )
+  ) {
+
+    return options[i][0];
+
+  }
+
+}
+
+return null;
+
+}
+
+
+function drawPostExperimentScreen() {
+
+background(245);
+noStroke();
+
+textAlign(CENTER, BASELINE);
+fill(30);
+textSize(30);
+
+text(
+  ui("最後の質問", "Final question"),
+  LEGACY_W / 2,
+  150
+);
+
+fill(70);
+textSize(17);
+
+text(
+  ui(
+    "この実験に参加する以前から、ブーバ・キキ効果を知っていましたか？",
+    "Before taking part in this experiment, did you know about the Bouba–Kiki effect?"
+  ),
+  LEGACY_W / 2,
+  285
+);
+
+const options =
+getPriorKnowledgeOptions();
+
+for (
+let i = 0;
+i < options.length;
+i++
+) {
+
+  const r =
+    getPostOptionRect(i);
+
+  const selected =
+    priorKnowledge ===
+    options[i][0];
+
+  fill(
+    selected
+    ? 45
+    : 235
+  );
+
+  noStroke();
+
+  rect(
+    r.x,
+    r.y,
+    r.w,
+    r.h,
+    9
+  );
+
+  fill(
+    selected
+    ? 255
+    : 45
+  );
+
+  textAlign(CENTER, CENTER);
+  textSize(12.5);
+
+  text(
+    options[i][1],
+    r.x + r.w / 2,
+    r.y + r.h / 2
+  );
+
+}
+
+const ready =
+priorKnowledge !== null;
+
+fill(
+  ready
+  ? 45
+  : 205
+);
+
+noStroke();
+
+rect(
+  POST_FINISH_BUTTON.x,
+  POST_FINISH_BUTTON.y,
+  POST_FINISH_BUTTON.w,
+  POST_FINISH_BUTTON.h,
+  10
+);
+
+fill(
+  ready
+  ? 255
+  : 135
+);
+
+textAlign(CENTER, CENTER);
+textSize(16);
+
+text(
+  ui(
+    "回答して終了・CSVとPNGを保存",
+    "Submit and save CSV + PNG"
+  ),
+  POST_FINISH_BUTTON.x +
+  POST_FINISH_BUTTON.w / 2,
+  POST_FINISH_BUTTON.y +
+  POST_FINISH_BUTTON.h / 2
+);
+
+textAlign(LEFT, BASELINE);
+
+}
+
+
+// ============================================================
+// 実験完了・データ保存
+// ============================================================
+
+function drawCompleteScreen() {
+
+background(245);
+noStroke();
+
+textAlign(CENTER, BASELINE);
+fill(30);
+textSize(30);
+
+text(
+  ui("実験は終了です", "The experiment is complete"),
+  LEGACY_W / 2,
+  175
+);
+
+fill(90);
+textSize(17);
+
+text(
+  ui(
+    "ご協力ありがとうございました。",
+    "Thank you for taking part."
+  ),
+  LEGACY_W / 2,
+  235
+);
+
+fill(55);
+textSize(15);
+
+text(
+  dataSavedAutomatically
+  ? ui(
+      "データ一式（CSVとPNG）のZIP保存を開始しました。ダウンロードフォルダーをご確認ください。",
+      "The ZIP download (CSV and PNG images) was started. Please check your Downloads folder."
+    )
+  : ui(
+      "保存を開始できませんでした。下のボタンから再試行してください。",
+      "The download could not be started. Use the button below to retry."
+    ),
+  LEGACY_W / 2,
+  335
+);
+
+fill(110);
+textSize(12.5);
+
+text(
+  lastSavedFileName
+  ? lastSavedFileName
+  : "",
+  LEGACY_W / 2,
+  385
+);
+
+if (exportErrorMessage) {
+  fill(175, 42, 42);
+  textAlign(CENTER, CENTER);
+  textSize(13);
+  text(exportErrorMessage.slice(0, 95), LEGACY_W / 2, 445);
+}
+
+fill(45);
+noStroke();
+
+rect(
+  REDOWNLOAD_BUTTON.x,
+  REDOWNLOAD_BUTTON.y,
+  REDOWNLOAD_BUTTON.w,
+  REDOWNLOAD_BUTTON.h,
+  10
+);
+
+fill(255);
+textAlign(CENTER, CENTER);
+textSize(16);
+
+text(
+  ui("ZIPを再保存", "Save ZIP again"),
+  REDOWNLOAD_BUTTON.x +
+  REDOWNLOAD_BUTTON.w / 2,
+  REDOWNLOAD_BUTTON.y +
+  REDOWNLOAD_BUTTON.h / 2
+);
+
+textAlign(LEFT, BASELINE);
+
+}
+
+
+// ============================================================
+// UNDOボタン
+// ============================================================
+
+function drawUndoButton() {
+
+const enabled =
+undoStack.length > 0;
+
+noStroke();
+
+fill(
+  enabled
+  ? 45
+  : 205
+);
+
+rect(
+  UNDO_BUTTON.x,
+  UNDO_BUTTON.y,
+  UNDO_BUTTON.w,
+  UNDO_BUTTON.h,
+  7
+);
+
+fill(
+  enabled
+  ? 255
+  : 135
+);
+
+textSize(15);
+
+textAlign(
+  CENTER,
+  CENTER
+);
+
+text(
+  ui("↶ 直前の選択をやり直す", "↶ Undo last choice"),
+  UNDO_BUTTON.x +
+  UNDO_BUTTON.w / 2,
+  UNDO_BUTTON.y +
+  UNDO_BUTTON.h / 2
+);
+
+textAlign(
+  LEFT,
+  BASELINE
+);
+
+}
+
+
+// ============================================================
+// ROUND履歴
+// ============================================================
+
+function appendCurrentRoundRecord(
+stageAtSelection,
+selectedIndexValue,
+dselValue,
+selectedParameters
+) {
+
+if (!selectedParameters) {
+return;
+}
+
+const shapeMeta = shapes[selectedIndexValue] || {};
+
+currentRoundRecords.push({
+  participantId: participantId,
+  targetWord: currentTarget,
+  order: selectedTaskOrder,
+  taskPosition: currentTaskIndex + 1,
+  round: roundNumber,
+  selectionCount: selectionHistory.length + 1,
+  stage: stageAtSelection,
+  selectedIndex: selectedIndexValue,
+  candidateSource: shapeMeta.source || "unknown",
+  candidateRole: shapeMeta.generationRole || "unknown",
+  localCenter:shapeMeta.generationCenter ?? null,
+  localWidth:shapeMeta.generationWidth ?? null,
+  localDelta:shapeMeta.generationDelta ?? null,
+  localSign:shapeMeta.generationSign ?? null,
+  dsel: dselValue,
+  visualMovement: selectionHistory.length > 0
+    ? visualShapeDistance(selectionHistory[selectionHistory.length-1], selectedParameters)
+    : null,
+  choiceTimeMs: currentChoiceElapsedMs,
+  recoveryActive: roundRecoveryActive,
+  earlyTemplateIndex: shapeMeta.generationTemplateIndex ?? null,
+  earlyContinuumPosition: shapeMeta.generationContinuumPosition ?? null,
+  earlyContinuumBlend: shapeMeta.generationContinuumBlend ?? null,
+  parameters: cloneParameters(selectedParameters)
+});
+
+}
+
+
+// 1回の選択につき、実際に提示されていた9候補の全99値を保持する。
+// 候補表示位置はインデックスと独立してランダムになるため座標も保存する。
+function appendCurrentCandidateRecords(stageAtSelection, selectedIndexValue) {
+  for (let i = 0; i < SHAPE_COUNT; i++) {
+    const item = shapes[i];
+    if (!item || !item.parameters) {
+      throw new Error("候補記録エラー: 9図形が揃っていません");
+    }
+    const pos = getCardPosition(i);
+    currentCandidateRecords.push({
+      participantId: participantId,
+      targetWord: currentTarget,
+      order: selectedTaskOrder,
+      taskPosition: currentTaskIndex + 1,
+      round: roundNumber,
+      stage: stageAtSelection,
+      candidateIndex: i,
+      isSelected: i === selectedIndexValue ? 1 : 0,
+      cardX: pos.x, cardY: pos.y,
+      candidateSource: item.source || "unknown",
+      candidateRole: item.generationRole || "unknown",
+      localCenter: item.generationCenter ?? null,
+      localWidth: item.generationWidth ?? null,
+      localDelta: item.generationDelta ?? null,
+      localSign: item.generationSign ?? null,
+      recoveryActive: roundRecoveryActive,
+      earlyTemplateIndex: item.generationTemplateIndex ?? null,
+      earlyContinuumPosition: item.generationContinuumPosition ?? null,
+      earlyContinuumBlend: item.generationContinuumBlend ?? null,
+      parameters: cloneParameters(item.parameters)
+    });
+  }
+}
+
+// ============================================================
+// 図形選択
+// ============================================================
+
+function selectShape(
+index
+) {
+
+if (
+isTransitioning ||
+!shapes[index] ||
+!shapes[index].parameters
+) {
+
+return;
+
+}
+
+saveUndoSnapshot();
+currentChoiceElapsedMs = roundStartedAtMs == null ? null
+  : Math.max(0,Date.now()-roundStartedAtMs);
+
+isTransitioning = true;
+
+selectedIndex = index;
+
+for (
+let i = 0;
+i < shapes.length;
+i++
+) {
+
+if (
+  shapes[i]
+) {
+
+  shapes[i].selected =
+    false;
+
+}
+
+}
+
+shapes[index].selected =
+true;
+
+const selected =
+shapes[index].parameters;
+
+// この選択がどの探索段階で行われたかを保持する。
+// この後 updateStageTransition() で段階が変わっても、
+// そのROUNDのデータを誤って次段階へ混ぜないために使う。
+const stageAtSelection = currentStage;
+
+appendCurrentCandidateRecords(stageAtSelection, index);
+
+// ==========================================================
+// 初回
+// ==========================================================
+
+if (
+selectionHistory.length === 0
+) {
+
+referenceShape =
+  cloneParameters(
+    selected
+  );
+
+appendCurrentRoundRecord(
+  stageAtSelection,
+  index,
+  null,
+  selected
+);
+
+selectionHistory.push(
+  cloneParameters(
+    selected
+  )
+);
+
+redraw();
+
+setTimeout(
+  function() {
+
+    roundNumber++;
+
+    generateNextRound();
+
+    isTransitioning =
+      false;
+
+    redraw();
+
+  },
+  350
+);
+
+return;
+
+}
+
+// ==========================================================
+// D
+// ==========================================================
+
+const previous =
+selectionHistory[
+selectionHistory.length - 1
+];
+
+const selectedMovement =
+parameterDistance(
+previous,
+selected
+);
+
+appendCurrentRoundRecord(
+  stageAtSelection,
+  index,
+  selectedMovement,
+  selected
+);
+
+// Middleで提示された候補から選んだ形をMiddle専用履歴へ追加。
+if (
+stageAtSelection === "middle"
+) {
+
+  middleSelectionHistory.push(
+    cloneParameters(
+      selected
+    )
+  );
+
+  if (
+    middleSelectionHistory.length > 24
+  ) {
+    middleSelectionHistory.shift();
+  }
+
+}
+
+// Lateで提示された候補から選んだ形をLate専用履歴へ追加。
+if (
+stageAtSelection === "late"
+) {
+
+  lateSelectionHistory.push(
+    cloneParameters(
+      selected
+    )
+  );
+
+  if (
+    lateSelectionHistory.length > 24
+  ) {
+    lateSelectionHistory.shift();
+  }
+
+}
+
+// ==========================================================
+// reference更新
+// ==========================================================
+
+referenceShape =
+cloneParameters(
+selected
+);
+
+// referenceShape は今回実際に選ばれた形。
+selectionHistory.push(
+cloneParameters(
+selected
+)
+);
+
+// ==========================================================
+// 段階遷移
+// ==========================================================
+
+updateStageTransition();
+
+// ==========================================================
+// 自動安定判定（参加者の確認画面を挟んでから終了する）
+// ==========================================================
+
+updateConvergence();
+
+if (preferenceConverged) {
+  showAutomaticConvergenceReview();
+  return;
+}
+
+redraw();
+
+setTimeout(
+function() {
+
+  roundNumber++;
+
+  generateNextRound();
+
+  isTransitioning =
+    false;
+
+  redraw();
+
+},
+350
+
+);
+
+}
+
+// ============================================================
+// 段階遷移
+//
+// Earlyの混合率はROUND2から段階的に0.95→0.26へ縮小する。
+// Middleは全体/局所/複合が0.35、Lateは全体・複合0.20、局所0.15。
+// Earlyは多方向探索、Middle/Lateは特徴群別の探索を行う。
+// 段階移行の判断には輪郭距離と最低・最大選択回数を用いる。
+// ============================================================
+
+// Earlyは5回以降、最新2移動がともに0.025以下、または10回でMiddleへ。
+// Middleは5回以降、最新2移動がともに0.020以下、または8回でLateへ。
+// 移動は99パラメータ距離ではなく、描画された輪郭間の距離で判定する。
+function updateStageTransition() {
+  if(currentStage === 'early') {
+    const stats=calculateRecentVisualMovementStats(selectionHistory,EARLY_MOVEMENT_THRESHOLD);
+    const stable=movementStatsMeetCriterion(stats,EARLY_MOVEMENT_THRESHOLD);
+    if(roundNumber>=MIN_EARLY_ROUNDS && (stable || roundNumber>=MAX_EARLY_ROUNDS)) {
+      earlyTransitionRound=roundNumber;
+      earlyTransitionReason=stable?'stable':'max_round';
+      earlyTransitionMovements=calculateRecentMovementStats(selectionHistory).movements.slice();
+      earlyTransitionVisualMovements=stats.movements.slice();
+      currentStage='middle';
+      middleStartRound=roundNumber+1;
+      middleSelectionHistory=[cloneParameters(referenceShape)];
+    }
+    return;
+  }
+  if(currentStage === 'middle') {
+    const count=middleStartRound===null?0:roundNumber-middleStartRound+1;
+    const stats=calculateRecentVisualMovementStats(middleSelectionHistory,MIDDLE_MOVEMENT_THRESHOLD);
+    const stable=movementStatsMeetCriterion(stats,MIDDLE_MOVEMENT_THRESHOLD);
+    if(count>=MIN_MIDDLE_ROUNDS && (stable||count>=MAX_MIDDLE_ROUNDS)) {
+      middleTransitionRound=roundNumber;
+      middleTransitionReason=stable?'stable':'max_round';
+      middleTransitionMovements=calculateRecentMovementStats(middleSelectionHistory).movements.slice();
+      middleTransitionVisualMovements=stats.movements.slice();
+      currentStage='late';
+      lateStartRound=roundNumber+1;
+      lateSelectionHistory=[cloneParameters(referenceShape)];
+    }
+    return;
+  }
+  currentStage='late';
+}
+
+// ============================================================
+// Late3回目から自動的に「終了／続行」の確認を提示する条件を判定する。
+// 条件：直近3回の輪郭距離のうち2回以上が0.008以下、最新も0.008以下。
+// 前回の形を選んだかどうかは一切使用しない。
+// ※ これは終了確認のタイミングであり、理想形への到達を意味しない。
+// ============================================================
+function updateConvergence() {
+  preferenceConverged = false;
+  autoReviewTrigger = null;
+  if (currentStage !== "late") return;
+
+  const lateRoundsCompleted = lateStartRound !== null
+    ? roundNumber - lateStartRound + 1 : 0;
+  if (lateRoundsCompleted < AUTO_CONVERGENCE_MIN_LATE_SELECTIONS) return;
+  if (lastAutoReviewSelectionCount !== null &&
+      selectionHistory.length - lastAutoReviewSelectionCount <= AUTO_REVIEW_COOLDOWN_SELECTIONS) return;
+
+  // Lateへの移行時に保存した基準形から、Late内の3選択分だけを比較する。
+  const stats = calculateRecentVisualMovementStats(lateSelectionHistory);
+  if (!stats.ready) return;
+  const recent = stats.movements.slice(-AUTO_CONVERGENCE_CONSECUTIVE_MOVES);
+  if (recent.length !== AUTO_CONVERGENCE_CONSECUTIVE_MOVES ||
+      !recent.every(Number.isFinite)) return;
+
+  const cfg = CONVERGENCE_RULE;
+  const numSmall = recent.filter(d => d <= cfg.threshold).length;
+  const latestSmall = recent[recent.length - 1] <= cfg.threshold;
+  if (numSmall >= cfg.minSmallMovements &&
+      (!cfg.latestMustBeSmall || latestSmall)) {
+    autoReviewTrigger = "late_stable_visual_v21";
+    preferenceConverged = true;
+  }
+}
+
+
+// ============================================================
+// プロファイル平均
+// ============================================================
+
+function profileDisplayAverage(
+profile
+) {
+
+let sum = 0;
+
+for (
+let i = 0;
+i < profile.length;
+i++
+) {
+sum += profile[i];
+}
+
+return sum / profile.length;
+
+}
+
+// 0.5が中立のプロファイルについて、平均ではなく
+// 0.5からのRMS偏差を0〜1へ正規化して表示する。
+// 尖端性の強さ・アンカー配置の偏りの表示に使用する。
+function profileDisplayCenteredRMS(
+profile
+) {
+
+if (
+!profile ||
+profile.length === 0
+) {
+return 0;
+}
+
+let sumSquares = 0;
+for (
+let i = 0;
+i < profile.length;
+i++
+) {
+sumSquares +=
+  sq(
+    profile[i] - 0.5
+  );
+}
+
+const rms =
+sqrt(
+sumSquares /
+profile.length
+);
+
+return constrain(
+rms / 0.5,
+0,
+1
+);
+
+}
+
+// ============================================================
+// CSV共通数値整形
+// ============================================================
+
+function formatResultNumber(
+value
+) {
+
+const numberValue =
+Number(value);
+
+if (
+!Number.isFinite(
+  numberValue
+)
+) {
+
+return "";
+
+}
+
+return numberValue.toFixed(8);
+
+}
+
+// ============================================================
+// 本実験データCSV
+//
+// 全回答後に統合CSVと最終形状PNGをZIPとして保存する。
+// model_version 列に使用した生成モデルを記録する。
+// task_summary行：各課題の最終結果・評価・6要約特徴・最終raw99。
+// round行       ：各ROUNDの輪郭距離と選択履歴・6要約特徴。
+// Google Sheetsでは record_type でフィルタして分析する。
+// ============================================================
+
+function csvEscape(value) {
+
+if (value === null || value === undefined) {
+return "";
+}
+
+const s = String(value);
+
+if (
+s.includes(",") ||
+s.includes("\n") ||
+s.includes("\"")
+) {
+return "\"" + s.replace(/\"/g, "\"\"") + "\"";
+}
+
+return s;
+
+}
+
+function movementAt(items, index) {
+
+if (!items || index < 0 || index >= items.length) {
+return "";
+}
+
+return formatResultNumber(items[index]);
+
+}
+
+// 尖端性は平均0.5へ中心化しているため、平均値ではなく
+// 0.5からのRMS偏差を「尖端性の強さ」として要約する。
+function calculatePointednessStrengthForAnalysis(shape) {
+
+if (!shape || !shape.pointednessProfile) {
+return null;
+}
+
+return profileDisplayCenteredRMS(
+  shape.pointednessProfile
+);
+
+}
+
+// 角度性は32点の平均値を主分析用の代表値とする。
+function calculateAngularityMeanForAnalysis(shape) {
+
+if (!shape || !shape.angularityProfile) {
+return null;
+}
+
+return profileDisplayAverage(
+  shape.angularityProfile
+);
+
+}
+
+// アンカー配置は生の32値平均ではなく、実際の描画に使われる
+// 32個の角度間隔が等間隔からどれだけずれているかを要約する。
+// 0 = 完全な等間隔。値が大きいほど頂点の密集・疎開が大きい。
+// 等間隔の平均角度を1としたRMS偏差なので無次元量。
+function calculateAnchorIrregularityForAnalysis(shape) {
+
+if (!shape || !shape.anchorOffsetProfile) {
+return null;
+}
+
+const angles =
+buildAnchorAngleSequence(
+  shape.anchorOffsetProfile
+);
+
+if (!angles || angles.length !== NUM_ANCHORS) {
+return null;
+}
+
+const equalInterval =
+TWO_PI / NUM_ANCHORS;
+
+let sumSquares = 0;
+
+for (let i = 0; i < NUM_ANCHORS; i++) {
+
+  const current = angles[i];
+  const next =
+    i === NUM_ANCHORS - 1
+    ? angles[0] + TWO_PI
+    : angles[i + 1];
+
+  const interval =
+    next - current;
+
+  const normalizedDeviation =
+    (
+      interval - equalInterval
+    ) /
+    equalInterval;
+
+  sumSquares +=
+    sq(normalizedDeviation);
+}
+
+return sqrt(
+sumSquares / NUM_ANCHORS
+);
+
+}
+
+function getShapeAnalysisSummary(shape) {
+
+if (!shape) {
+return {
+  elongation: null,
+  frequency: null,
+  amplitude: null,
+  pointednessStrength: null,
+  angularityMean: null,
+  anchorIrregularity: null
+};
+}
+
+return {
+  elongation: shape.elongation,
+  frequency: shape.frequency,
+  amplitude: shape.amplitude,
+  pointednessStrength:
+    calculatePointednessStrengthForAnalysis(shape),
+  angularityMean:
+    calculateAngularityMeanForAnalysis(shape),
+  anchorIrregularity:
+    calculateAnchorIrregularityForAnalysis(shape)
+};
+
+}
+
+function appendAnalysisValues(values, shape) {
+
+const summary =
+getShapeAnalysisSummary(shape);
+
+values.push(
+  summary.elongation !== null
+    ? formatResultNumber(summary.elongation)
+    : "",
+  summary.frequency !== null
+    ? formatResultNumber(summary.frequency)
+    : "",
+  summary.amplitude !== null
+    ? formatResultNumber(summary.amplitude)
+    : "",
+  summary.pointednessStrength !== null
+    ? formatResultNumber(summary.pointednessStrength)
+    : "",
+  summary.angularityMean !== null
+    ? formatResultNumber(summary.angularityMean)
+    : "",
+  summary.anchorIrregularity !== null
+    ? formatResultNumber(summary.anchorIrregularity)
+    : ""
+);
+
+}
+
+function appendShapeValues(values, shape) {
+
+if (!shape) {
+  for (let i = 0; i < SHAPE_PARAMETER_DIMENSION; i++) {
+    values.push("");
+  }
+  return;
+}
+
+values.push(
+  formatResultNumber(shape.elongation),
+  formatResultNumber(shape.frequency),
+  formatResultNumber(shape.amplitude)
+);
+
+for (let i = 0; i < NUM_ANCHORS; i++) {
+  values.push(formatResultNumber(shape.pointednessProfile[i]));
+}
+
+for (let i = 0; i < NUM_ANCHORS; i++) {
+  values.push(formatResultNumber(shape.angularityProfile[i]));
+}
+
+for (let i = 0; i < NUM_ANCHORS; i++) {
+  values.push(formatResultNumber(shape.anchorOffsetProfile[i]));
+}
+
+}
+
+function appendFinalRawHeaders(
+headers
+) {
+
+headers.push(
+  "final_raw_elongation",
+  "final_raw_frequency",
+  "final_raw_amplitude"
+);
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+  headers.push(
+    "final_raw_pointedness_" +
+    String(i + 1).padStart(2, "0")
+  );
+
+}
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+  headers.push(
+    "final_raw_angularity_" +
+    String(i + 1).padStart(2, "0")
+  );
+
+}
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+  headers.push(
+    "final_raw_anchor_" +
+    String(i + 1).padStart(2, "0")
+  );
+
+}
+
+}
+
+
+function appendFinalRawValues(
+values,
+shape
+) {
+
+if (!shape) {
+
+  for (
+  let i = 0;
+  i < SHAPE_PARAMETER_DIMENSION;
+  i++
+  ) {
+
+    values.push("");
+
+  }
+
+  return;
+
+}
+
+values.push(
+  formatResultNumber(shape.elongation),
+  formatResultNumber(shape.frequency),
+  formatResultNumber(shape.amplitude)
+);
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+  values.push(
+    formatResultNumber(
+      shape.pointednessProfile[i]
+    )
+  );
+
+}
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+  values.push(
+    formatResultNumber(
+      shape.angularityProfile[i]
+    )
+  );
+
+}
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+  values.push(
+    formatResultNumber(
+      shape.anchorOffsetProfile[i]
+    )
+  );
+
+}
+
+}
+
+
+function appendBlankFinalRawValues(
+values
+) {
+
+for (
+let i = 0;
+i < SHAPE_PARAMETER_DIMENSION;
+i++
+) {
+
+  values.push("");
+
+}
+
+}
+
+
+// 1ファイルでGoogle Sheetsへ読み込めるよう、
+// task_summary行とround行を同一CSVへ保存する。
+// record_type列でフィルタすれば主分析とROUND分析を分離できる。
+function buildMasterCSV(includeInProgress=false) {
+
+const headers = [
+  "record_type",
+  "model_version",
+  "participant_id",
+  "experiment_language",
+  "session_started_at",
+  "age_group",
+  "gender",
+  "design_experience",
+  "prior_bouba_kiki_knowledge",
+  "order",
+  "task_position",
+  "target_word",
+
+  // task_summary用
+  "termination_type",
+  "termination_round",
+  "convergence_continue_count",
+  "selection_count",
+  "duration_seconds",
+  "word_likeness_rating_1to7",
+  "satisfaction_rating_1to7",
+  "early_transition_round",
+  "early_transition_reason",
+  "early_transition_dsel_1",
+  "early_transition_dsel_2",
+  "early_transition_dsel_3",
+  "middle_transition_round",
+  "middle_transition_reason",
+  "middle_transition_dsel_1",
+  "middle_transition_dsel_2",
+  "middle_transition_dsel_3",
+  "final_recent_dsel_1",
+  "final_recent_dsel_2",
+  "final_recent_dsel_3",
+
+  // round用
+  "round",
+  "stage",
+  "selected_index_0based",
+  "candidate_source",
+  "candidate_role",
+  "local_center",
+  "local_width",
+  "local_delta",
+  "local_sign",
+  "dsel",
+
+  // task_summary / round 共通の6特徴
+  "elongation",
+  "frequency",
+  "amplitude",
+  "pointedness_strength",
+  "angularity_mean",
+  "anchor_irregularity"
+];
+
+appendFinalRawHeaders(
+  headers
+);
+// 追加列（既存の列順を変えない）。
+headers.push("candidate_index_0based", "candidate_was_selected_0or1",
+             "card_x", "card_y");
+headers.push("shape_raw_elongation", "shape_raw_frequency", "shape_raw_amplitude");
+for (let i = 0; i < NUM_ANCHORS; i++)
+  headers.push("shape_raw_pointedness_" + String(i+1).padStart(2,"0"));
+for (let i = 0; i < NUM_ANCHORS; i++)
+  headers.push("shape_raw_angularity_" + String(i+1).padStart(2,"0"));
+for (let i = 0; i < NUM_ANCHORS; i++)
+  headers.push("shape_raw_anchor_" + String(i+1).padStart(2,"0"));
+// 旧実験データと同じ列構造を維持するための互換フィールド。
+headers.push("auto_converged_0or1", "auto_convergence_trigger",
+             "auto_convergence_dsel_threshold", "auto_convergence_movements_json");
+headers.push("satisfaction_reason_text");
+// 段階移行と終了確認に使う輪郭距離・設定値を記録する。
+headers.push("visual_distance_metric", "selected_visual_distance",
+  "early_transition_visual_1", "early_transition_visual_2", "early_transition_visual_3",
+  "middle_transition_visual_1", "middle_transition_visual_2", "middle_transition_visual_3",
+  "final_recent_visual_1", "final_recent_visual_2", "final_recent_visual_3",
+  "visual_early_threshold", "visual_middle_threshold",
+  "visual_late_threshold", "visual_auto_threshold");
+headers.push("v14_width_profile", "v21_convergence_policy", "v14_late_local_width",
+  "v21_previous_selection_required_0or1", "v21_convergence_small_threshold",
+  "v21_convergence_required_small_of_3", "v21_min_previous_required_of_3");
+headers.push("v15_canvas_resolution", "v15_review_cooldown_selections",
+  "v15_convergence_review_count", "v15_convergence_review_responses_json");
+headers.push("v16_imagination_reach_1to7","v16_candidate_clarity_1to7",
+  "v16_choice_time_ms","v16_recovery_mode_0or1",
+  "v16_random_seed","v16_experiment_build");
+headers.push("v17_early_genre_exploration_0or1","v17_early_template_index_0based");
+headers.push("v20_early_target_complexity_level","v20_early_blend_ratio");
+// 新しい「候補の選びやすさ」は以前の「見分けやすさ」と別の列に保存。
+headers.push("v27_exploration_control_1to7", "v27_candidate_choice_ease_1to7",
+             "v27_selection_strategy");
+
+const lines = [
+  headers
+    .map(csvEscape)
+    .join(",")
+];
+
+
+// ------------------------------------------------------------
+// task_summary：1課題につき1行
+// ------------------------------------------------------------
+
+for (
+let i = 0;
+i < taskResults.length;
+i++
+) {
+
+  const r =
+    taskResults[i];
+
+  const values = [
+    "task_summary",
+    MODEL_VERSION,
+    r.participantId,
+    experimentLanguage || "",
+    sessionStartedAtIso,
+    participantAgeGroup || "",
+    gender || "",
+    designExperience || "",
+    priorKnowledge || "",
+    r.order,
+    r.taskPosition,
+    r.targetWord,
+
+    r.terminationType,
+    r.terminationRound,
+    r.convergenceContinueCount,
+    r.selectionCount,
+    r.durationSeconds !== null
+      ? formatResultNumber(
+          r.durationSeconds
+        )
+      : "",
+    r.wordLikenessRating,
+    "", // 現在尋ねない旧評価項目。列互換性のため空欄
+    r.earlyTransitionRound,
+    r.earlyTransitionReason,
+    movementAt(
+      r.earlyTransitionMovements,
+      0
+    ),
+    movementAt(
+      r.earlyTransitionMovements,
+      1
+    ),
+    movementAt(
+      r.earlyTransitionMovements,
+      2
+    ),
+    r.middleTransitionRound,
+    r.middleTransitionReason,
+    movementAt(
+      r.middleTransitionMovements,
+      0
+    ),
+    movementAt(
+      r.middleTransitionMovements,
+      1
+    ),
+    movementAt(
+      r.middleTransitionMovements,
+      2
+    ),
+    movementAt(
+      r.finalMovements,
+      0
+    ),
+    movementAt(
+      r.finalMovements,
+      1
+    ),
+    movementAt(
+      r.finalMovements,
+      2
+    ),
+
+    "", "", "", "", "", "", "", "", "", ""
+  ];
+
+  appendAnalysisValues(
+    values,
+    r.finalShape
+  );
+
+  appendFinalRawValues(
+    values,
+    r.finalShape
+  );
+  values.push("", "", "", "");
+  appendShapeValues(values, null);
+  values.push(r.terminationType === "auto_convergence_confirmed" ? 1 : 0,
+              r.acceptedAutoReviewTrigger || "",
+              "", // 現在使わない旧閾値列。列互換性のため空欄
+              r.terminationType === "auto_convergence_confirmed"
+                ? JSON.stringify(r.finalVisualMovements.slice(-AUTO_CONVERGENCE_CONSECUTIVE_MOVES)) : "");
+  values.push(""); // 現在尋ねない旧自由記述列は空欄
+  values.push(VISUAL_DISTANCE_METRIC_NAME, "",
+    ...[0,1,2].map(i=>movementAt(r.earlyTransitionVisualMovements,i)),
+    ...[0,1,2].map(i=>movementAt(r.middleTransitionVisualMovements,i)),
+    ...[0,1,2].map(i=>movementAt(r.finalVisualMovements,i)),
+    EARLY_VISUAL_MOVEMENT_THRESHOLD, MIDDLE_VISUAL_MOVEMENT_THRESHOLD,
+    LATE_MOVEMENT_THRESHOLD, AUTO_CONVERGENCE_VISUAL_THRESHOLD);
+  values.push(WIDTH_PROFILE_MODE, CONVERGENCE_POLICY, stageWidth("late","local"),
+    0, CONVERGENCE_RULE.threshold,
+    CONVERGENCE_RULE.minSmallMovements, 0);
+  values.push(CANVAS_W + "x" + CANVAS_H, AUTO_REVIEW_COOLDOWN_SELECTIONS,
+    r.autoReviewCount, JSON.stringify(r.autoReviewEvents || []));
+  values.push("","",
+    "","",sessionRandomSeed ?? "",MAIN_EXPERIMENT_BUILD);
+  values.push(0,"");
+  values.push("","");
+  values.push(r.explorationControlRating ?? "",r.candidateChoiceEaseRating ?? "",
+              r.selectionStrategy ?? "");
+
+  lines.push(
+    values
+      .map(csvEscape)
+      .join(",")
+  );
+
+}
+
+
+// ------------------------------------------------------------
+// round：選択1回につき1行
+// ------------------------------------------------------------
+
+const roundHistoryRows=includeInProgress?allRoundRecords.concat(currentRoundRecords):allRoundRecords;
+for (
+let i = 0;
+i < roundHistoryRows.length;
+i++
+) {
+
+  const r =
+    roundHistoryRows[i];
+
+  const values = [
+    "round",
+    MODEL_VERSION,
+    r.participantId,
+    experimentLanguage || "",
+    sessionStartedAtIso,
+    participantAgeGroup || "",
+    gender || "",
+    designExperience || "",
+    priorKnowledge || "",
+    r.order,
+    r.taskPosition,
+    r.targetWord,
+
+    // task_summary専用列
+    "", "", "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "",
+
+    // round専用列
+    r.round,
+    r.stage,
+    r.selectedIndex,
+    r.candidateSource,
+    r.candidateRole || "unknown",
+    r.localCenter ?? "",
+    r.localWidth === null || r.localWidth === undefined ? "" : formatResultNumber(r.localWidth),
+    r.localDelta === null || r.localDelta === undefined ? "" : formatResultNumber(r.localDelta),
+    r.localSign ?? "",
+    r.dsel === null ||
+    r.dsel === undefined
+      ? ""
+      : formatResultNumber(
+          r.dsel
+        )
+  ];
+
+  appendAnalysisValues(
+    values,
+    r.parameters
+  );
+
+  appendBlankFinalRawValues(
+    values
+  );
+  values.push("", "", "", "");
+  appendShapeValues(values, r.parameters);
+  values.push("", "", "", "");
+  values.push("");
+  values.push(VISUAL_DISTANCE_METRIC_NAME,
+    r.visualMovement === null || r.visualMovement === undefined ? "" : formatResultNumber(r.visualMovement),
+    ...Array(13).fill(""));
+  values.push(...Array(7).fill(""));
+  values.push(...Array(4).fill(""));
+  values.push("","",r.choiceTimeMs ?? "",r.recoveryActive ?? 0,
+    sessionRandomSeed ?? "",MAIN_EXPERIMENT_BUILD);
+  values.push(0,r.earlyTemplateIndex ?? "");
+  values.push(r.earlyContinuumPosition ?? "",r.earlyContinuumBlend ?? "");
+  values.push("","","");
+
+  lines.push(
+    values
+      .map(csvEscape)
+      .join(",")
+  );
+
+}
+
+// ------------------------------------------------------------
+// candidate: 選択したROUNDで実際に提示した9図形を9行で記録
+// これにより未選択候補を含め、当時の選択肢を再構成できる。
+// ------------------------------------------------------------
+const candidateHistoryRows=includeInProgress?allCandidateRecords.concat(currentCandidateRecords):allCandidateRecords;
+for (const r of candidateHistoryRows) {
+  const values = [
+    "candidate", MODEL_VERSION, r.participantId,
+    experimentLanguage || "", sessionStartedAtIso,
+    participantAgeGroup || "", gender || "",
+    designExperience || "", priorKnowledge || "",
+    r.order, r.taskPosition, r.targetWord,
+    // task_summary専用列（19列）
+    ...Array(20).fill(""),
+    // round専用列：候補番号をselected_index列に流用しない
+    r.round, r.stage, "", r.candidateSource, r.candidateRole,
+    r.localCenter ?? "",
+    r.localWidth == null ? "" : formatResultNumber(r.localWidth),
+    r.localDelta == null ? "" : formatResultNumber(r.localDelta),
+    r.localSign ?? "", ""
+  ];
+  appendAnalysisValues(values, r.parameters);
+  appendBlankFinalRawValues(values);
+  values.push(r.candidateIndex, r.isSelected, r.cardX, r.cardY);
+  appendShapeValues(values, r.parameters);
+  values.push("", "", "", "");
+  values.push("");
+  values.push(VISUAL_DISTANCE_METRIC_NAME, ...Array(14).fill(""));
+  values.push(...Array(7).fill(""));
+  values.push(...Array(4).fill(""));
+  values.push("","","",r.recoveryActive ?? 0,sessionRandomSeed ?? "",MAIN_EXPERIMENT_BUILD);
+  values.push(0,r.earlyTemplateIndex ?? "");
+  values.push(r.earlyContinuumPosition ?? "",r.earlyContinuumBlend ?? "");
+  values.push("","","");
+
+  lines.push(values.map(csvEscape).join(","));
+}
+
+return (
+  lines.join("\n") +
+  "\n"
+);
+
+}
+
+
+function safeParticipantIdForFileName() {
+
+const clean =
+participantId.replace(
+  /[^A-Za-z0-9_-]/g,
+  "_"
+);
+
+return (
+  clean ||
+  "participant"
+);
+
+}
+
+// ============================================================
+// 全回答後、CSV＋最終図形PNG3点を1つのZIPにして保存。
+// ZIP中に 1 CSV、ブーバPNG、キキPNG、比較用PNG の4ファイル。
+// 外部ライブラリは使わず、ZIPのSTORE（無圧縮）方式で組み立てる。
+// ファイルを別々にダウンロードしないため、複数DLのブラウザ制限を回避する。
+// ============================================================
+const FINAL_PNG_SIZE = 1024;
+const SUMMARY_PNG_WIDTH = 1800;
+const SUMMARY_PNG_HEIGHT = 1000;
+
+function getFinalTaskShapes() {
+  if(taskResults.length !== 2)
+    throw new Error('2課題の完了データがありません。');
+  const results = {};
+  for (const item of taskResults) {
+    if (!item || !item.finalShape || !['bouba','kiki'].includes(item.targetWord))
+      throw new Error('最終形状のデータが不足しています。');
+    if (results[item.targetWord]) throw new Error('同じ課題の結果が重複しています。');
+    if (!modelBContourPoints(item.finalShape, 6))
+      throw new Error('最終形状の輪郭が生成できません。');
+    results[item.targetWord] = item.finalShape;
+  }
+  if(!results.bouba || !results.kiki) throw new Error('ブーバとキキ両方の結果が必要です。');
+  return results;
+}
+
+// 画面描画と同じmodelBContourPoints（32アンカー＋ベジェ制御点）を
+// 24点/区間で精細に採点し、実際の輪郭を等方拡大して描く。
+// UIのスクリーンショットは使わず、最終99パラメータから再描画する。
+function drawPngContour(ctx, params, cx, cy, boxW, boxH) {
+  const points=modelBContourPoints(params,24);
+  if(!points || points.length<3) throw new Error('PNGの輪郭生成に失敗しました。');
+  let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;
+  for(const p of points) {
+    minX=Math.min(minX,p.x);maxX=Math.max(maxX,p.x);
+    minY=Math.min(minY,p.y);maxY=Math.max(maxY,p.y);
+  }
+  const w=maxX-minX, h=maxY-minY;
+  if(!(w>0&&h>0))throw new Error('PNGの輪郭サイズが不正です。');
+  // 82%までを図形が占める。細長い場合でも余白を確保し、縦横比を維持。
+  const factor=Math.min(boxW*0.82/w,boxH*0.82/h);
+  const mx=(minX+maxX)/2,my=(minY+maxY)/2;
+  ctx.save();
+  ctx.translate(cx,cy);
+  ctx.scale(factor,factor);
+  ctx.translate(-mx,-my);
+  ctx.beginPath();
+  ctx.moveTo(points[0].x,points[0].y);
+  for(let i=1;i<points.length;i++)ctx.lineTo(points[i].x,points[i].y);
+  ctx.closePath();
+  ctx.fillStyle='#ffffff';
+  ctx.strokeStyle='#1e1e1e';
+  // p5表示と同様「白塗り＋黒い輪郭」。印刷時も見やすい線幅。
+  ctx.lineWidth=Math.max(1.6,3/factor);
+  ctx.lineJoin='round';
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function createExportCanvas(w,h) {
+  const canvas=document.createElement('canvas');
+  canvas.width=w;canvas.height=h;
+  const ctx=canvas.getContext('2d');
+  if(!ctx)throw new Error('画像出力用Canvasが使えません。');
+  ctx.fillStyle='#ffffff';ctx.fillRect(0,0,w,h);
+  return {canvas,ctx};
+}
+
+function pngBytesFromCanvas(canvas) {
+  // toDataURLは同期処理。参加者が保存ボタンを押した操作の中で
+  // ZIPのダウンロードを開始できるよう、非同期のタイマーを使わない。
+  const dataURL=canvas.toDataURL('image/png');
+  if(!dataURL.startsWith('data:image/png;base64,'))
+    throw new Error('PNGの出力に失敗しました。');
+  const base64=dataURL.slice(dataURL.indexOf(',')+1);
+  const binary=atob(base64);
+  const bytes=new Uint8Array(binary.length);
+  for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
+  return bytes;
+}
+
+function makeFinalShapePng(params) {
+  const {canvas,ctx}=createExportCanvas(FINAL_PNG_SIZE,FINAL_PNG_SIZE);
+  drawPngContour(ctx,params,FINAL_PNG_SIZE/2,FINAL_PNG_SIZE/2,
+    FINAL_PNG_SIZE,FINAL_PNG_SIZE);
+  return pngBytesFromCanvas(canvas);
+}
+
+function makeComparisonPng(bouba,kiki) {
+  const {canvas,ctx}=createExportCanvas(SUMMARY_PNG_WIDTH,SUMMARY_PNG_HEIGHT);
+  ctx.fillStyle='#222222';ctx.font='36px sans-serif';ctx.textAlign='center';
+  ctx.fillText('Bouba',SUMMARY_PNG_WIDTH*0.25,95);
+  ctx.fillText('Kiki',SUMMARY_PNG_WIDTH*0.75,95);
+  drawPngContour(ctx,bouba,SUMMARY_PNG_WIDTH*0.25,550,790,790);
+  drawPngContour(ctx,kiki,SUMMARY_PNG_WIDTH*0.75,550,790,790);
+  return pngBytesFromCanvas(canvas);
+}
+
+function calculateCRC32(bytes) {
+  let crc=0xffffffff;
+  for(let i=0;i<bytes.length;i++) {
+    crc^=bytes[i];
+    for(let j=0;j<8;j++)crc=(crc&1)?((crc>>>1)^0xedb88320):(crc>>>1);
+  }
+  return (crc^0xffffffff)>>>0;
+}
+
+function writeZipArchive(entries) {
+  // ZIP仕様に従う非圧縮アーカイブ。全ファイル名はASCII。
+  // サイズが大きくなりすぎる場合にZIP64なしの制限を明示する。
+  const enc=new TextEncoder();
+  const locals=[],centrals=[];
+  let offset=0;
+  const now=new Date();
+  const time=((now.getHours()&31)<<11)|((now.getMinutes()&63)<<5)|((Math.floor(now.getSeconds()/2))&31);
+  const date=(((Math.max(1980,now.getFullYear())-1980)&127)<<9)|(((now.getMonth()+1)&15)<<5)|(now.getDate()&31);
+  for(const e of entries) {
+    const name=enc.encode(e.name);
+    const data=e.data instanceof Uint8Array?e.data:new Uint8Array(e.data);
+    if(data.length>0xffffffff||offset>0xffffffff||name.length>65535)
+      throw new Error('ZIPサイズが形式上限を超えました。');
+    const crc=calculateCRC32(data);
+    const head=new Uint8Array(30+name.length),hl=new DataView(head.buffer);
+    hl.setUint32(0,0x04034b50,true);hl.setUint16(4,20,true);
+    hl.setUint16(6,0x0800,true);hl.setUint16(8,0,true); // UTF-8, STORE
+    hl.setUint16(10,time,true);hl.setUint16(12,date,true);
+    hl.setUint32(14,crc,true);hl.setUint32(18,data.length,true);hl.setUint32(22,data.length,true);
+    hl.setUint16(26,name.length,true);hl.setUint16(28,0,true);head.set(name,30);
+    locals.push(head,data);
+    const center=new Uint8Array(46+name.length),cv=new DataView(center.buffer);
+    cv.setUint32(0,0x02014b50,true);cv.setUint16(4,20,true);cv.setUint16(6,20,true);
+    cv.setUint16(8,0x0800,true);cv.setUint16(10,0,true);
+    cv.setUint16(12,time,true);cv.setUint16(14,date,true);
+    cv.setUint32(16,crc,true);cv.setUint32(20,data.length,true);cv.setUint32(24,data.length,true);
+    cv.setUint16(28,name.length,true);cv.setUint16(30,0,true);cv.setUint16(32,0,true);
+    cv.setUint16(34,0,true);cv.setUint16(36,0,true);cv.setUint32(38,0,true);
+    cv.setUint32(42,offset,true);center.set(name,46);
+    centrals.push(center);
+    offset+=head.length+data.length;
+  }
+  const centralSize=centrals.reduce((s,c)=>s+c.length,0);
+  const tail=new Uint8Array(22),tv=new DataView(tail.buffer);
+  tv.setUint32(0,0x06054b50,true);tv.setUint16(4,0,true);tv.setUint16(6,0,true);
+  tv.setUint16(8,entries.length,true);tv.setUint16(10,entries.length,true);
+  tv.setUint32(12,centralSize,true);tv.setUint32(16,offset,true);tv.setUint16(20,0,true);
+  return new Blob([...locals,...centrals,tail],{type:'application/zip'});
+}
+
+function downloadZipFile(blob,fileName) {
+  const url=URL.createObjectURL(blob);
+  try {
+    const link=document.createElement('a');
+    link.href=url;link.download=fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } finally {
+    // ダウンロード開始までBlob URLを保持する。
+    setTimeout(()=>URL.revokeObjectURL(url),30000);
+  }
+}
+
+function saveExperimentZip() {
+  try {
+    if(priorKnowledge===null)throw new Error('事後質問が未回答です。');
+    const finals=getFinalTaskShapes();
+    const id=safeParticipantIdForFileName();
+    const files=[
+      {name:id+'_experiment_data.csv',data:new TextEncoder().encode('\uFEFF'+buildMasterCSV())},
+      {name:id+'_bouba_final.png',data:makeFinalShapePng(finals.bouba)},
+      {name:id+'_kiki_final.png',data:makeFinalShapePng(finals.kiki)},
+      {name:id+'_final_summary.png',data:makeComparisonPng(finals.bouba,finals.kiki)}
+    ];
+    const name=id+'_experiment_results.zip';
+    downloadZipFile(writeZipArchive(files),name);
+    lastSavedFileName=name;
+    savedExportFileNames=files.map(f=>f.name);
+    dataSavedAutomatically=true; // クリックを開始したという意味。ディスクへの保存確認ではない。
+    exportErrorMessage='';
+    return true;
+  } catch(err) {
+    dataSavedAutomatically=false;
+    exportErrorMessage=err&&err.message?String(err.message):String(err);
+    console.error('実験データZIPの保存処理でエラー:',err);
+    return false;
+  }
+}
+
+function finalizeExperimentAndSave() {
+  if(priorKnowledge===null)return;
+  // 保存ボタンへのクリック内で同期的にZIPを生成する。
+  saveExperimentZip();
+  screenMode='complete';
+  redraw();
+}
+
+
+// ============================================================
+// 図形生成
+// ============================================================
+
+// ============================================================
+// アンカー配置プロファイルから32頂点の角度列を作る
+//
+// 各値を「その頂点から次の頂点までの角度間隔の相対重み」とみなし、
+// 独立乱数の自由度は残しつつ、隣接3点だけ軽く平滑化してから使う。
+// 正の値だけを使って総和が 2π になるよう正規化する。
+// アンカー配置は密集・疎開を作り、輪郭の角張り自体は angularity に委ねる。
+// ============================================================
+
+function buildAnchorAngleSequence(
+anchorOffsetProfile
+) {
+
+const profile =
+anchorOffsetProfile
+? anchorOffsetProfile
+: buildNeutralAnchorOffsetProfile();
+
+const smoothed =
+new Array(NUM_ANCHORS);
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+const prevIndex =
+  (i - 1 + NUM_ANCHORS) % NUM_ANCHORS;
+
+const nextIndex =
+  (i + 1) % NUM_ANCHORS;
+
+smoothed[i] =
+  clamp01(profile[prevIndex]) * ANCHOR_INTERVAL_SMOOTH_PREV +
+  clamp01(profile[i]) * ANCHOR_INTERVAL_SMOOTH_CENTER +
+  clamp01(profile[nextIndex]) * ANCHOR_INTERVAL_SMOOTH_NEXT;
+
+}
+
+const intervalWeights =
+new Array(NUM_ANCHORS);
+
+let totalWeight = 0;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+
+// 目標図形の再現試験で比較した切替可能なアンカー配置。
+// 既定は検証用の拡張方式（他の5特徴群、32点、ベジェは元コードのまま）。
+// 改善方式の形状が必ず有効とは限らないため、本実験に直接適用する前に
+// 輪郭の自己交差と提示候補の多様性を検査すること。
+const weight=Math.exp(3.4*(smoothed[i]-0.5));
+
+intervalWeights[i] = weight;
+totalWeight += weight;
+
+}
+
+if (
+totalWeight <= 0.000001
+) {
+
+totalWeight = NUM_ANCHORS;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+intervalWeights[i] = 1.0;
+}
+
+}
+
+const angles =
+new Array(NUM_ANCHORS);
+
+let cumulativeAngle = 0;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+angles[i] = cumulativeAngle;
+cumulativeAngle +=
+  TWO_PI *
+  intervalWeights[i] /
+  totalWeight;
+}
+
+return angles;
+
+}
+
+function drawGeneratedShape(
+p
+) {
+
+if (
+!p
+) {
+return;
+}
+
+// ========================================================
+// アンカー角度
+//
+// 振幅の山谷と実際の頂点位置を一致させるため、
+// 先にアンカー配置から32頂点の実角度を求める。
+// ========================================================
+
+const anchorOffsetProfile =
+p.anchorOffsetProfile
+? p.anchorOffsetProfile
+: buildNeutralAnchorOffsetProfile();
+
+const anchorAngles =
+buildAnchorAngleSequence(
+  anchorOffsetProfile
+);
+
+// ========================================================
+// 第1層：大域形状
+//
+// 振幅・周波数の波は等間隔indexではなく、
+// 実際のアンカー角度上で評価する。
+// ========================================================
+
+const baseRadii =
+new Array(NUM_ANCHORS);
+
+const waveCount =
+lerp(
+  1,
+  10,
+  p.frequency
+);
+
+const lowerWaveCount =
+floor(waveCount);
+
+const upperWaveCount =
+min(
+  10,
+  lowerWaveCount + 1
+);
+
+const waveBlend =
+waveCount -
+lowerWaveCount;
+
+const waveAmplitude =
+p.amplitude *
+0.36;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+const angle =
+anchorAngles[i];
+
+const lowerWave =
+sin(
+  angle *
+  lowerWaveCount
+);
+
+const upperWave =
+sin(
+  angle *
+  upperWaveCount
+);
+
+const wave =
+lerp(
+  lowerWave,
+  upperWave,
+  waveBlend
+);
+
+baseRadii[i] =
+BASE_RADIUS *
+(
+  1 +
+  wave *
+  waveAmplitude
+);
+
+}
+
+// ========================================================
+// 第2層：局所尖端性
+// ========================================================
+
+const sharpenedRadii =
+new Array(NUM_ANCHORS);
+
+let pointednessMeanValue = 0;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+pointednessMeanValue +=
+  clamp01(
+    p.pointednessProfile[i]
+  );
+}
+
+pointednessMeanValue /=
+NUM_ANCHORS;
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+const localPointedness =
+clamp01(
+  p.pointednessProfile[i]
+);
+
+const centeredPointedness =
+localPointedness -
+pointednessMeanValue;
+
+const pointednessOffset =
+pointednessRadiusOffset(centeredPointedness);
+
+const radius =
+baseRadii[i] +
+pointednessOffset;
+
+sharpenedRadii[i] =
+max(
+  BASE_RADIUS * 0.10,
+  radius
+);
+
+}
+
+// ========================================================
+// 第3層：アンカー角度配置＋伸長性
+// ========================================================
+
+const anchors = [];
+
+// 伸長性は0〜1で保持し、0.5を中立とする。
+// 0.5より大きいと横長、0.5より小さいと縦長へ変形する。
+// パラメータ値そのものは0〜1全域を使い、
+// 見た目への反映だけ ELONGATION_VISUAL_GAIN で弱める。
+const signedElongation =
+constrain(
+  (
+    p.elongation -
+    0.5
+  ) *
+  2.0 *
+  ELONGATION_VISUAL_GAIN,
+  -1.0,
+  1.0
+);
+
+const stretchX =
+signedElongation >= 0
+? lerp(
+    1.0,
+    2.00,
+    signedElongation
+  )
+: lerp(
+    1.0,
+    0.22,
+    -signedElongation
+  );
+
+const stretchY =
+signedElongation >= 0
+? lerp(
+    1.0,
+    0.22,
+    signedElongation
+  )
+: lerp(
+    1.0,
+    2.00,
+    -signedElongation
+  );
+
+for (
+let i = 0;
+i < NUM_ANCHORS;
+i++
+) {
+
+const angle =
+anchorAngles[i];
+
+const radius =
+sharpenedRadii[i];
+
+let x =
+cos(angle) *
+radius;
+
+let y =
+sin(angle) *
+radius;
+
+x *= stretchX;
+y *= stretchY;
+
+anchors.push({
+  x: x,
+  y: y
+});
+
+}
+
+// 角度性32値はベジェハンドル長へ作用。
+drawBezierPath(
+  anchors,
+  p.angularityProfile
+);
+
+}
+
+// ============================================================
+// Bézier
+// ============================================================
+
+function drawBezierPath(
+points,
+angularityProfile
+) {
+
+if (
+!points ||
+!angularityProfile
+) {
+
+return;
+
+}
+
+fill(255);
+
+stroke(30);
+
+strokeWeight(2);
+
+beginShape();
+
+for (
+let i = 0;
+i < points.length;
+i++
+) {
+
+const p0 =
+  points[
+    (
+      i -
+      1 +
+      points.length
+    ) %
+    points.length
+  ];
+
+const p1 =
+  points[i];
+
+const p2 =
+  points[
+    (
+      i + 1
+    ) %
+    points.length
+  ];
+
+const p3 =
+  points[
+    (
+      i + 2
+    ) %
+    points.length
+  ];
+
+// angularityProfile[i] は「点iの角度性」。
+// セグメント単位ではなくアンカー単位で対応させるため、
+// p1側とp2側でそれぞれ別のハンドル強度を用いる。
+const angularityAtP1 =
+  clamp01(
+    angularityProfile[i]
+  );
+
+const angularityAtP2 =
+  clamp01(
+    angularityProfile[
+      (
+        i + 1
+      ) %
+      points.length
+    ]
+  );
+
+const {cp1x,cp1y,cp2x,cp2y} = bezierControlPoints(
+  p0,p1,p2,p3,angularityAtP1,angularityAtP2
+);
+
+for (
+  let t = 0;
+  t <= 1;
+  t +=
+    1 /
+    SAMPLES_PER_SEGMENT
+) {
+
+  const x =
+    cubicBezier(
+      p1.x,
+      cp1x,
+      cp2x,
+      p2.x,
+      t
+    );
+
+  const y =
+    cubicBezier(
+      p1.y,
+      cp1y,
+      cp2y,
+      p2.y,
+      t
+    );
+
+  vertex(
+    x,
+    y
+  );
+
+}
+
+}
+
+endShape(
+CLOSE
+);
+
+}
+
+// ============================================================
+// 3次ベジェ
+// ============================================================
+
+function cubicBezier(
+p0,
+p1,
+p2,
+p3,
+t
+) {
+
+const u =
+1 -
+t;
+
+return (
+
+u *
+u *
+u *
+p0
+
++
+
+3 *
+u *
+u *
+t *
+p1
+
++
+
+3 *
+u *
+t *
+t *
+p2
+
++
+
+t *
+t *
+t *
+p3
+
+);
+
+}
+
+// Model B candidate contour validity guard (verification prototype).
+// No new shape parameters. Recomputes the 32-anchor cubic Bezier contour at 24 samples/segment.
+// Returns false if a nonadjacent pair of edges intersects or shape coordinates are non-finite.
+// Designed to be appended to p5.js source with existing helper functions.
+function modelBContourPoints(p, stepsPerSegment = 24) {
+  if (!p || !p.pointednessProfile || !p.angularityProfile || !p.anchorOffsetProfile) return null;
+  const N = NUM_ANCHORS;
+  const angles = buildAnchorAngleSequence(p.anchorOffsetProfile);
+  const waveCount = lerp(1, 10, p.frequency);
+  const lo = floor(waveCount);
+  const hi = min(10, lo + 1);
+  const waveBlend = waveCount - lo;
+  const waveAmplitude = p.amplitude * 0.36;
+  let mean = 0;
+  for (let i = 0; i < N; i++) mean += constrain(p.pointednessProfile[i], 0, 1);
+  mean /= N;
+  const signed = constrain((p.elongation - 0.5) * 2.0 * ELONGATION_VISUAL_GAIN, -1, 1);
+  const sx = signed >= 0 ? lerp(1.0, 2.0, signed) : lerp(1.0, .22, -signed);
+  const sy = signed >= 0 ? lerp(1.0, .22, signed) : lerp(1.0, 2.0, -signed);
+  const pts = [];
+  for (let i = 0; i < N; i++) {
+    const theta = angles[i];
+    const wave = lerp(sin(theta * lo), sin(theta * hi), waveBlend);
+    const radius = Math.max(BASE_RADIUS * .10,
+      BASE_RADIUS * (1 + waveAmplitude * wave) +
+      pointednessRadiusOffset(constrain(p.pointednessProfile[i], 0, 1) - mean));
+    pts.push({x:cos(theta) * radius * sx, y:sin(theta) * radius * sy});
+  }
+  const contour = [];
+  for (let i = 0; i < N; i++) {
+    const p0 = pts[(i+N-1)%N],p1=pts[i],p2=pts[(i+1)%N],p3=pts[(i+2)%N];
+    const ang1 = constrain(p.angularityProfile[i],0,1);
+    const ang2 = constrain(p.angularityProfile[(i+1)%N],0,1);
+    const {cp1x:c1x,cp1y:c1y,cp2x:c2x,cp2y:c2y} =
+      bezierControlPoints(p0,p1,p2,p3,ang1,ang2);
+    for(let j=0;j<stepsPerSegment;j++){
+      const t=j/stepsPerSegment;
+      const x=cubicBezier(p1.x,c1x,c2x,p2.x,t);
+      const y=cubicBezier(p1.y,c1y,c2y,p2.y,t);
+      if(!Number.isFinite(x)||!Number.isFinite(y))return null;
+      contour.push({x,y});
+    }
+  }
+  return contour;
+}
+function isModelBContourValid(p) {
+  const xy=modelBContourPoints(p,24);
+  if(!xy || xy.length<3) return false;
+  const m=xy.length;
+  let twiceArea=0;
+  const seg=[];
+  for(let i=0;i<m;i++){
+    const a=xy[i],b=xy[(i+1)%m];
+    twiceArea+=a.x*b.y-a.y*b.x;
+    const minx=Math.min(a.x,b.x),maxx=Math.max(a.x,b.x),miny=Math.min(a.y,b.y),maxy=Math.max(a.y,b.y);
+    seg.push({a,b,minx,maxx,miny,maxy});
+  }
+  if(Math.abs(twiceArea)<1) return false;
+  const eps=1e-9;
+  function intersects(u,v){
+    if(u.maxx<v.minx-eps||v.maxx<u.minx-eps||u.maxy<v.miny-eps||v.maxy<u.miny-eps)return false;
+    const ax=u.b.x-u.a.x, ay=u.b.y-u.a.y,bx=v.b.x-v.a.x,by=v.b.y-v.a.y;
+    const dx=v.a.x-u.a.x,dy=v.a.y-u.a.y;
+    const den=ax*by-ay*bx;
+    if(Math.abs(den)<eps){
+      // Parallel or collinear. For nonadjacent near-coincident segments, err on safe side.
+      const d1=dx*ay-dy*ax;
+      if(Math.abs(d1)>eps)return false;
+      return true;
+    }
+    const t=(dx*by-dy*bx)/den;
+    const s=(dx*ay-dy*ax)/den;
+    return t>=-eps&&t<=1+eps&&s>=-eps&&s<=1+eps;
+  }
+  // Sweep-line broad phase: only inspect edges whose X intervals overlap.
+  // Cuts the typical cost drastically compared with checking every edge pair.
+  const order=Array.from({length:m},(_,i)=>i).sort((i,j)=>seg[i].minx-seg[j].minx);
+  let active=[];
+  for(const idx of order){
+    const candidate=seg[idx];
+    active=active.filter(i=>seg[i].maxx>=candidate.minx-eps);
+    for(const other of active){
+      if(Math.abs(idx-other)===1 || (idx===0&&other===m-1) || (other===0&&idx===m-1))continue;
+      if(intersects(candidate,seg[other]))return false;
+    }
+    active.push(idx);
+  }
+  return true;
+}
