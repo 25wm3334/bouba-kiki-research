@@ -1,1 +1,153 @@
+/**
+ * Shape & Sound V37.29 cloud receiver for a spreadsheet-bound Google Apps Script.
+ * Deploy as WEB APP: execute as researcher / access Anyone (subject to university policy).
+ * Run setupStorage() ONCE from the Script editor before deploying.
+ * Raw data are kept in the researcher's PRIVATE Google Drive folder.
+ */
+const CLOUD_VERSION = 'V37.30a-cloud-2026-11-19';
+const EXPECTED_UI_VERSION = 'V37.30a-profile-validation-fix-2026-11-19';
+const EXPECTED_GENERATOR_VERSION = 'V37.29-v3727-balanced-role-preserving-recovery-v1';
+const SHEET_NAME = 'responses';
+const INTENDED_RESEARCHER_EMAIL='hina.design173@gmail.com';
+const HEADERS = [
+  'received_at', 'submission_id', 'student_number', 'ui_version', 'generator_version',
+  'bouba_rounds', 'kiki_rounds', 'bouba_fit7', 'kiki_fit7',
+  'bouba_end_reason', 'kiki_end_reason', 'prior_knowledge',
+  'json_file_url', 'csv_file_url', 'json_bytes', 'csv_chars', 'sha256'
+];
 
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('音と形の印象に関する研究 | 実験参加画面');
+}
+
+/** Researcher-only setup. Run manually from the Apps Script editor once. */
+function setupStorage() {
+  const activeEmail=Session.getEffectiveUser().getEmail();
+  if(activeEmail && activeEmail.toLowerCase()!==INTENDED_RESEARCHER_EMAIL.toLowerCase())
+    throw new Error('この研究は '+INTENDED_RESEARCHER_EMAIL+' のアカウントで設定してください。現在: '+activeEmail);
+  const props = PropertiesService.getScriptProperties();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) throw new Error('Googleスプレッドシートの「拡張機能 → Apps Script」から作成してください。');
+  let folderId = props.getProperty('RESEARCH_FOLDER_ID');
+  if (!folderId) {
+    const folder = DriveApp.createFolder('ShapeSound_Research_Data_' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyyMMdd'));
+    folderId = folder.getId();
+    props.setProperty('RESEARCH_FOLDER_ID', folderId);
+  }
+  props.setProperty('RESEARCH_SHEET_ID', ss.getId());
+  const sheet = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
+  ensureHeader_(sheet);
+  sheet.setFrozenRows(1);
+  sheet.getRange(1, 1, 1, HEADERS.length).setFontWeight('bold');
+  Logger.log('Intended researcher account: ' + INTENDED_RESEARCHER_EMAIL);
+  Logger.log('Ready. Spreadsheet: ' + ss.getUrl());
+  Logger.log('Private Drive folder: https://drive.google.com/drive/folders/' + folderId);
+  return {spreadsheetUrl:ss.getUrl(), folderUrl:'https://drive.google.com/drive/folders/' + folderId};
+}
+
+/** Called only from the Google Apps Script-hosted Index page, using google.script.run. */
+function submitExperiment(request) {
+  // The script runs under the researcher's account; never return file URLs to participants.
+  const props = PropertiesService.getScriptProperties();
+  const folderId = props.getProperty('RESEARCH_FOLDER_ID');
+  const sheetId = props.getProperty('RESEARCH_SHEET_ID');
+  if (!folderId || !sheetId) throw new Error('研究者のクラウド保存先が未設定です。研究担当者へ連絡してください。');
+  const id = String(request && request.submissionId || '');
+  if (!/^[a-zA-Z0-9_-]{12,100}$/.test(id)) throw new Error('受付番号の形式が正しくありません。');
+  if (!request || !['gzip-base64','plain-json'].includes(request.codec) || typeof request.value !== 'string') {
+    throw new Error('送信形式が不正です。');
+  }
+  if (request.value.length > 15000000) throw new Error('送信データが大きすぎます。研究担当者へ連絡してください。');
+
+  let text;
+  try {
+    if (request.codec === 'gzip-base64') {
+      const bytes = Utilities.base64Decode(request.value);
+      if (bytes.length > 10000000) throw new Error('compressed limit');
+      text = Utilities.ungzip(Utilities.newBlob(bytes, 'application/gzip')).getDataAsString('UTF-8');
+    } else text = request.value;
+  } catch (e) { throw new Error('データの復号に失敗しました。再試行してください。'); }
+  if (text.length > 25000000) throw new Error('実験データが大きすぎます。');
+  let payload;
+  try { payload = JSON.parse(text); } catch(e) { throw new Error('回答の読み取りに失敗しました。'); }
+  if (!payload || payload.submissionId !== id || !payload.data || typeof payload.csv !== 'string') {
+    throw new Error('データ構造が不正です。');
+  }
+  const d = payload.data;
+  validateStudy_(d);
+  if (payload.csv.length < 500 || payload.csv.length > 16000000 || !payload.csv.startsWith('"record_type","student_number"')) {
+    throw new Error('分析用CSVが不正です。');
+  }
+  const json = JSON.stringify(d);
+  const hash = sha256_(json);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(25000);
+  try {
+    const sheet = SpreadsheetApp.openById(sheetId).getSheetByName(SHEET_NAME);
+    if (!sheet) throw new Error('回答シートが見つかりません。');
+    ensureHeader_(sheet);
+    if (sheet.getLastRow() > 1) {
+      const range=sheet.getRange(2,2,sheet.getLastRow()-1,1);
+      const existing=range.createTextFinder(id).matchEntireCell(true).findNext();
+      if (existing) return {ok:true,receipt:id,duplicate:true};
+    }
+    const folder=DriveApp.getFolderById(folderId);
+    const name='SoundShape_'+id;
+    const jsonFile=ensureFile_(folder,name+'.json',json,'application/json');
+    const csvFile=ensureFile_(folder,name+'.csv',payload.csv,'text/csv');
+    const b=d.tasks.find(t=>t.word==='bouba'), k=d.tasks.find(t=>t.word==='kiki');
+    const safeValue = v => {const x=String(v ?? ''); return /^[=+@-]/.test(x) ? "'"+x : x;};
+    sheet.appendRow([
+      new Date(), id, safeValue(d.participant.id), d.uiVersion||'', d.generatorVersion||'',
+      b.selectionCount, k.selectionCount, b.evaluation.soundFit7, k.evaluation.soundFit7,
+      safeValue(b.evaluation.endReason), safeValue(k.evaluation.endReason), safeValue(d.priorKnowledge),
+      jsonFile.getUrl(),csvFile.getUrl(), Utilities.newBlob(json).getBytes().length, payload.csv.length,hash
+    ]);
+    SpreadsheetApp.flush();
+    return {ok:true,receipt:id,duplicate:false};
+  } catch(error) {
+    console.error('save failed for receipt '+id+' : '+error);
+    throw new Error('クラウド保存処理が完了しませんでした。通信を確認して再試行するか研究担当者へ連絡してください。');
+  } finally { lock.releaseLock(); }
+}
+
+function validateStudy_(d) {
+  if (!d || d.completed !== true || !d.finishedAt || !d.participant || !Array.isArray(d.tasks) || d.tasks.length!==2) throw new Error('未完了または不正な実験データです。');
+  if (d.uiVersion !== EXPECTED_UI_VERSION || d.generatorVersion !== EXPECTED_GENERATOR_VERSION) throw new Error('実験バージョンが一致しません。新しい Index.html と Code.gs をセットでデプロイしてください。');
+  if (!/^[a-zA-Z0-9_-]{1,30}$/.test(String(d.participant.id||''))) throw new Error('参加者番号が不正です。');
+  const found = d.tasks.map(t=>t.word).sort().join(',');
+  if (found !== 'bouba,kiki') throw new Error('2課題が揃っていません。');
+  d.tasks.forEach(t => {
+    if(!Array.isArray(t.rounds)||t.selectionCount!==t.rounds.length)throw new Error('探索回数が不正です。');
+    if(!t.evaluation||!Number.isFinite(t.evaluation.soundFit7)||t.evaluation.soundFit7<1||t.evaluation.soundFit7>7||!t.evaluation.endReason)throw new Error('評価回答が不正です。');
+    if(!Array.isArray(t.finalShape192)||t.finalShape192.length!==192||t.finalShape192.some(x=>!Number.isFinite(x)))throw new Error('最終形状のデータが不正です。');
+    if(!Array.isArray(t.restartHistory)) throw new Error('課題のやり直し履歴がありません。');
+    t.restartHistory.forEach((a,i)=>{
+      if(a.attemptNumber!==i+1||!Array.isArray(a.rounds)||a.selectionCount!==a.rounds.length)throw new Error('やり直し履歴が不正です。');
+      if(!Array.isArray(a.startCandidates)||a.startCandidates.length!==8||!Array.isArray(a.pendingCandidates)||a.pendingCandidates.length!==9)throw new Error('やり直した試行の候補が欠落しています。');
+      if(a.pendingCandidates.some(x=>!Array.isArray(x.shape192)||x.shape192.length!==192))throw new Error('やり直した試行の形状データが不足しています。');
+      a.rounds.forEach(r=>{
+        if(!Array.isArray(r.offers)||r.offers.length!==9||r.offers.some(c=>!Array.isArray(c.shape192)||c.shape192.length!==192))throw new Error('やり直した試行の9候補が不足しています。');
+      });
+    });
+    if(t.attemptNumber!==t.restartHistory.length+1)throw new Error('試行番号が一致しません。');
+    t.rounds.forEach((r,i)=>{ 
+      if(r.round!==i+1||!Array.isArray(r.offers)||r.offers.length!==9||!Number.isInteger(r.selectedGridIndex)||r.selectedGridIndex<0||r.selectedGridIndex>8)throw new Error('候補記録が欠落しています。');
+      if(r.offers.some(o=>!Array.isArray(o.shape192)||o.shape192.length!==192))throw new Error('候補座標が欠落しています。');
+    });
+  });
+}
+function ensureFile_(folder,name,content,mime){
+  const existing=folder.getFilesByName(name);
+  if(existing.hasNext())return existing.next(); // Retries are idempotent even after partial failures.
+  return folder.createFile(Utilities.newBlob(content,mime,name));
+}
+function ensureHeader_(sheet){
+  if(sheet.getLastRow()===0)sheet.appendRow(HEADERS);
+  else if(String(sheet.getRange(1,1).getValue())!==HEADERS[0])throw new Error('回答シートのヘッダーが一致しません。既存の回答は上書きしません。');
+}
+function sha256_(value){
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,value,Utilities.Charset.UTF_8)
+    .map(b=>(b&255).toString(16).padStart(2,'0')).join('');
+}
